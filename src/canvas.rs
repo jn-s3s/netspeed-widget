@@ -116,6 +116,11 @@ impl Canvas {
         &self.pixels
     }
 
+    /// Resets every pixel to transparent so the buffer can be repainted.
+    pub fn clear(&mut self) {
+        self.pixels.fill(0);
+    }
+
     /// Composites one colour over one pixel with the given coverage.
     pub fn blend(&mut self, x: i32, y: i32, color: Color, coverage: f32) {
         if x < 0 || y < 0 || x >= self.width || y >= self.height || coverage <= 0.0 {
