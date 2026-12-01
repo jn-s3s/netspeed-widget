@@ -32,10 +32,16 @@ impl Fonts {
             ((logical_height - 6.0) / 2.0).clamp(11.0, 13.0)
         };
         let value = Font::new("Segoe UI", (size * scale).round() as i32, 600)?;
-        let digit_cell = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-            .into_iter()
-            .map(|digit| value.measure(digit))
-            .fold(0.0_f32, f32::max);
+        let mut digit_cell = 0.0_f32;
+        let mut widest_digit = '0';
+        for digit in '0'..='9' {
+            let mut buf = [0u8; 4];
+            let width = value.measure(digit.encode_utf8(&mut buf));
+            if width > digit_cell {
+                digit_cell = width;
+                widest_digit = digit;
+            }
+        }
         let unit = Font::new("Segoe UI", (11.0 * scale).round() as i32, 400)?;
         let number_width = ["999+", "99.9", "9.99", "<0.01", "—"]
             .into_iter()
@@ -63,10 +69,23 @@ impl Fonts {
             .into_iter()
             .map(|text| value.measure(text))
             .fold(0.0_f32, f32::max);
-        // Measure every supported latency using the actual selected font and DPI.
-        for ms in 0..=999 {
-            status_width = status_width.max(value.measure(&format!("{ms} ms")));
+        // Latency labels are "N ms" with N up to 999 (or the fixed ">1 s").
+        // Measure each single digit exactly and bound longer labels with the
+        // widest digit repeated, avoiding a thousand GDI calls per font.
+        for digit in '0'..='9' {
+            let mut buf = [0u8; 4];
+            let text = format!("{} ms", digit.encode_utf8(&mut buf));
+            status_width = status_width.max(value.measure(&text));
         }
+        for len in 2..=3 {
+            let label = format!("{} ms", widest_digit.to_string().repeat(len));
+            status_width = status_width.max(value.measure(&label));
+        }
+        // Analytic upper bound: no "N ms" label exceeds three digit cells plus
+        // the fixed suffix. GDI sums per-glyph advances and applies no pair
+        // kerning, so this equals the widest "DDD ms" label exactly; a text
+        // backend that applied tracking would need this bound re-derived.
+        status_width = status_width.max(3.0 * digit_cell + value.measure(" ms"));
         let pct_width = digit_cell * 3.0 + scale + unit.measure("%");
         let label_width = ["CPU", "RAM", "DSK", "SSD"]
             .into_iter()
@@ -627,6 +646,22 @@ mod tests {
     }
 
     #[test]
+    fn status_column_fits_every_latency_label_at_every_supported_scale() {
+        let _ui = crate::win::UI_TEST_LOCK.lock().unwrap();
+        for dpi in [96, 120, 144, 192] {
+            let fonts = Fonts::for_dpi(dpi, false, dpi as i32 / 2).unwrap();
+            for ms in 0..=999 {
+                let label = crate::latency::latency_label(ms as f64);
+                assert!(
+                    fonts.value.measure(&label) <= fonts.status_width,
+                    "{dpi} DPI: '{label}' exceeds the reserved status column"
+                );
+            }
+            assert!(fonts.value.measure(">1 s") <= fonts.status_width);
+        }
+    }
+
+    #[test]
     fn layout_scales_and_short_taskbars_use_one_line() {
         assert_eq!(
             effective_layout(DisplayLayout::Balanced, 48, 192),
@@ -815,6 +850,68 @@ mod tests {
                     .any(|pixel| pixel[3] > 0));
             }
         }
+    }
+
+    #[test]
+    fn recycled_canvas_matches_a_freshly_allocated_one() {
+        let _ui = crate::win::UI_TEST_LOCK.lock().unwrap();
+        let dpi = 96;
+        let height = dpi as i32 / 2;
+        let fonts = Fonts::for_dpi(dpi, false, height).unwrap();
+        let layout = DisplayLayout::Balanced;
+        let width = widget_width(layout, false, 0, &fonts);
+        let rate = RateText {
+            value: "999".to_string(),
+            unit: "Mbps",
+        };
+        let view = WidgetView {
+            down: &rate,
+            up: &rate,
+            status: DisplayState::Healthy(8.0),
+            failure_intensity: 1.0,
+            samples: &[],
+            layout,
+            show_graph: false,
+            graph_fill: false,
+            resources: &[],
+        };
+        let transparent = crate::theme::palette_for("Default");
+        // An opaque theme writes every pixel, so this is exactly the frame a
+        // recycled buffer keeps if it is reused without being cleared first.
+        let mut recycled = Canvas::new(width, height);
+        paint(
+            &mut recycled,
+            &fonts,
+            &view,
+            &crate::theme::palette_for("Dark"),
+            &mut TrafficGraph::new(),
+        );
+        let mut fresh = Canvas::new(width, height);
+        paint(
+            &mut fresh,
+            &fonts,
+            &view,
+            &transparent,
+            &mut TrafficGraph::new(),
+        );
+        assert_ne!(
+            recycled.pixels(),
+            fresh.pixels(),
+            "the opaque frame must differ from the transparent one for this check to mean anything"
+        );
+        recycled.clear();
+        paint(
+            &mut recycled,
+            &fonts,
+            &view,
+            &transparent,
+            &mut TrafficGraph::new(),
+        );
+        assert_eq!(
+            recycled.pixels(),
+            fresh.pixels(),
+            "a recycled canvas must match a fresh one once it is cleared"
+        );
     }
 
     fn sample_meters() -> [ResourceMeter; 4] {

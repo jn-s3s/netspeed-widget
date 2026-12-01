@@ -175,6 +175,8 @@ struct AppState {
     pending_position: Option<POINT>,
     pending_visibility: Option<bool>,
     pending_canvas: Option<Canvas>,
+    /// Recycled pixel buffer for the next paint, kept between blits.
+    canvas_scratch: Option<Canvas>,
     pending_tray_tip: Option<String>,
     blit_failed: bool,
     attach_failure: Option<String>,
@@ -205,37 +207,39 @@ impl AppState {
         )
     }
 
-    fn resource_meters(&self) -> Vec<ResourceMeter> {
-        if !self.show_resources {
-            return Vec::new();
-        }
+    /// Fills `out` with the enabled meters and returns the filled prefix.
+    fn resource_meters<'a>(&self, out: &'a mut [ResourceMeter; 4]) -> &'a [ResourceMeter] {
         let sys = self.latest_system.as_deref();
-        let mut meters = Vec::with_capacity(4);
-        if self.show_cpu {
-            meters.push(ResourceMeter {
-                label: 'C',
-                ratio: sys.map_or(0.0, |s| s.cpu_usage),
-            });
+        let candidates = [
+            (
+                self.show_resources && self.show_cpu,
+                'C',
+                sys.map_or(0.0, |s| s.cpu_usage),
+            ),
+            (
+                self.show_resources && self.show_memory,
+                'M',
+                sys.map_or(0.0, |s| s.memory_usage),
+            ),
+            (
+                self.show_resources && self.show_disk_activity,
+                'D',
+                sys.map_or(0.0, |s| s.disk_activity),
+            ),
+            (
+                self.show_resources && self.show_disk_storage,
+                'S',
+                sys.map_or(0.0, |s| s.disk_storage_ratio),
+            ),
+        ];
+        let mut count = 0;
+        for (enabled, label, ratio) in candidates {
+            if enabled {
+                out[count] = ResourceMeter { label, ratio };
+                count += 1;
+            }
         }
-        if self.show_memory {
-            meters.push(ResourceMeter {
-                label: 'M',
-                ratio: sys.map_or(0.0, |s| s.memory_usage),
-            });
-        }
-        if self.show_disk_activity {
-            meters.push(ResourceMeter {
-                label: 'D',
-                ratio: sys.map_or(0.0, |s| s.disk_activity),
-            });
-        }
-        if self.show_disk_storage {
-            meters.push(ResourceMeter {
-                label: 'S',
-                ratio: sys.map_or(0.0, |s| s.disk_storage_ratio),
-            });
-        }
-        meters
+        &out[..count]
     }
 }
 
@@ -400,6 +404,7 @@ pub fn run() -> Result<(), String> {
         pending_position: None,
         pending_visibility: None,
         pending_canvas: None,
+        canvas_scratch: None,
         pending_tray_tip: None,
         blit_failed: false,
         attach_failure: None,
@@ -1425,6 +1430,9 @@ unsafe fn widget_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     state.taskbar = None;
                     state.placed_for = None;
                     state.pending_canvas = None;
+                    // Release the recycled buffer too; the next widget may be a
+                    // different size, and nothing can blit it until rendered.
+                    state.canvas_scratch = None;
                     state.pending_position = None;
                     state.pending_visibility = None;
                 }
@@ -1701,9 +1709,23 @@ fn render(state: &mut AppState) {
     let Some(fonts) = state.fonts.as_ref() else {
         return;
     };
-    let mut canvas = Canvas::new(state.width, state.height);
+    // Reuse the recycled buffer when its size still matches; otherwise allocate.
+    // A recycled buffer must be cleared: transparent themes never paint the
+    // surface, so the previous frame would otherwise show through the glyphs.
+    // Canvas::new already yields a transparent buffer, so it needs no clearing.
+    let mut canvas = match state.canvas_scratch.take() {
+        Some(mut scratch) if scratch.width() == state.width && scratch.height() == state.height => {
+            scratch.clear();
+            scratch
+        }
+        _ => Canvas::new(state.width, state.height),
+    };
     let samples = state.sampler.history();
-    let meters = state.resource_meters();
+    let mut meter_buf = [ResourceMeter {
+        label: 'C',
+        ratio: 0.0,
+    }; 4];
+    let meters = state.resource_meters(&mut meter_buf);
     let view = WidgetView {
         down: &state.down_text,
         up: &state.up_text,
@@ -1716,7 +1738,7 @@ fn render(state: &mut AppState) {
         layout: state.effective_layout,
         show_graph: state.show_graph,
         graph_fill: state.graph_fill && !state.appearance.high_contrast,
-        resources: &meters,
+        resources: meters,
     };
     paint::paint(&mut canvas, fonts, &view, &state.palette, &mut state.graph);
     state.pending_canvas = Some(canvas);
@@ -1808,7 +1830,8 @@ fn flush_native_effects() {
                 )
             })
         };
-        let Some((widget, width, height, position, visibility, canvas, tip, mut tray)) = effects
+        let Some((widget, width, height, position, visibility, mut canvas, tip, mut tray)) =
+            effects
         else {
             break;
         };
@@ -1838,8 +1861,8 @@ fn flush_native_effects() {
                     let _ = ShowWindow(widget, SW_HIDE);
                 }
             } else {
-                if let Some(canvas) = canvas {
-                    blitted = Some(blit_layered(widget, &canvas));
+                if let Some(canvas_ref) = canvas.as_ref() {
+                    blitted = Some(blit_layered(widget, canvas_ref));
                 }
                 if let Some(show) = visibility {
                     unsafe {
@@ -1854,6 +1877,11 @@ fn flush_native_effects() {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(state) = guard.as_mut() {
             if state.widget == widget {
+                // Recycle the blitted buffer for the next paint instead of
+                // allocating a fresh canvas every frame.
+                if state.canvas_scratch.is_none() {
+                    state.canvas_scratch = canvas.take();
+                }
                 if positioned == Some(false) {
                     state.placement_available = false;
                     state.widget_shown = false;
