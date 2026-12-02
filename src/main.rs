@@ -8,12 +8,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod app;
 mod canvas;
 mod clock;
 mod config;
 mod format;
 mod graph;
+mod history;
 mod hotkey;
 mod latency;
 mod logger;
@@ -28,6 +30,7 @@ mod update;
 mod win;
 
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -38,8 +41,33 @@ pub use clock::now_epoch;
 /// Name of the mutex that keeps a second copy from starting.
 const INSTANCE_MUTEX: &str = "Local\\NetSpeedWidgetSingleInstance";
 
+/// The claimed single-instance handle, kept alive until shutdown.
+static INSTANCE_LOCK: OnceLock<Mutex<Option<OwnedHandle>>> = OnceLock::new();
+
+/// Releases the single-instance mutex so a relaunched copy can start.
+///
+/// Only used when restarting onto a staged self-update; the current process
+/// is about to exit anyway.
+pub fn release_single_instance() {
+    if let Some(slot) = INSTANCE_LOCK.get() {
+        let _ = slot.lock().unwrap_or_else(|err| err.into_inner()).take();
+    }
+}
+
+/// Re-claims the single-instance mutex after a failed update relaunch, so a
+/// second copy still cannot start while this one keeps running.
+pub fn reclaim_single_instance() {
+    if let Ok(mutex) = claim_single_instance() {
+        INSTANCE_LOCK
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .replace(mutex);
+    }
+}
+
 fn main() {
-    let _mutex = match claim_single_instance() {
+    let mutex = match claim_single_instance() {
         Ok(mutex) => mutex,
         Err(message) => {
             logger::error("app", &message);
@@ -47,6 +75,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    INSTANCE_LOCK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .replace(mutex);
 
     if let Err(err) = app::run() {
         logger::error("app", &format!("fatal startup error: {err}"));

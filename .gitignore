@@ -2,6 +2,10 @@
 target/
 dist/
 
+# Self-update staging files left beside a dev-checkout executable
+*.old
+*.new
+
 # Archived Python build artifacts (legacy/), including older root-level builds
 build/
 *.spec
