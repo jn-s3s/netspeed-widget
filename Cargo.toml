@@ -21,6 +21,7 @@ InternalName = "NetSpeedWidget"
 LegalCopyright = "Copyright (C) 2026 jn-s3s"
 
 [dependencies]
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-core = "0.58"

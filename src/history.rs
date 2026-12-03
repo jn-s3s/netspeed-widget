@@ -1,11 +1,13 @@
 //! Persistent traffic history: per-day byte totals and a speedtest log.
 //!
 //! The history lives in `history.json` beside the config, written through a
-//! staging file that is renamed into place, so a crash never leaves a torn
-//! file. Day buckets remember the session counters at their last record, so
-//! an app restart mid-day still attributes traffic correctly: after a restart
+//! staging file that is fsync'd and renamed into place, so a crash never
+//! leaves a torn file. The history remembers the last session counters it
+//! saw, so an app restart still attributes traffic correctly: after a restart
 //! the session counter is smaller than the stored one and the whole new
-//! session is counted once.
+//! session is counted once. Because the counters are tracked globally rather
+//! than per day, a midnight rollover credits only the traffic that actually
+//! arrived on the new day.
 //!
 //! Records are saved at most once a minute while traffic arrives; [`flush`]
 //! forces a save on shutdown and before an export.
@@ -27,12 +29,14 @@ pub const HISTORY_FILE: &str = "history.json";
 /// How many records trigger a background save.
 const SAVE_EVERY_RECORDS: u32 = 60;
 
-/// One calendar day of traffic. Session counters are internal bookkeeping.
+/// One calendar day of traffic.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DayTotal {
     pub date: String,
     pub down_bytes: u64,
     pub up_bytes: u64,
+    // Legacy per-day session bookkeeping, kept only to migrate old files into
+    // `History::last_session_*`. New records never write these.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_down_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +60,12 @@ pub struct History {
     days: Vec<DayTotal>,
     #[serde(default)]
     speedtests: Vec<HistorySpeedtest>,
+    /// The session counters at the last record, whatever the day. Tracking
+    /// them globally keeps midnight rollovers and restarts both correct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_session_down_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_session_up_bytes: Option<u64>,
 }
 
 impl History {
@@ -83,21 +93,23 @@ impl History {
                 insert_at
             }
         };
-        let day = &mut self.days[index];
-        // A counter below the stored session value means the app restarted
-        // (or the counter reset): count the whole current session once.
-        let down_delta = match day.session_down_bytes {
+        // A counter below the last recorded one means the app restarted (or
+        // the counter reset): count the whole current session once. Otherwise
+        // only the delta arrived since the last record — crediting the whole
+        // counter to a fresh day bucket would double-count earlier days.
+        let down_delta = match self.last_session_down_bytes {
             Some(previous) if down_bytes >= previous => down_bytes - previous,
             _ => down_bytes,
         };
-        let up_delta = match day.session_up_bytes {
+        let up_delta = match self.last_session_up_bytes {
             Some(previous) if up_bytes >= previous => up_bytes - previous,
             _ => up_bytes,
         };
+        self.last_session_down_bytes = Some(down_bytes);
+        self.last_session_up_bytes = Some(up_bytes);
+        let day = &mut self.days[index];
         day.down_bytes = day.down_bytes.saturating_add(down_delta);
         day.up_bytes = day.up_bytes.saturating_add(up_delta);
-        day.session_down_bytes = Some(down_bytes);
-        day.session_up_bytes = Some(up_bytes);
         while self.days.len() > HISTORY_DAYS_KEPT {
             self.days.remove(0);
         }
@@ -192,13 +204,34 @@ impl History {
     }
 }
 
-/// Days since the Unix epoch for a `YYYY-MM-DD` date, if parseable.
+/// Days in a month, with the Gregorian leap-year rule.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since the Unix epoch for a `YYYY-MM-DD` date, if it is a real date.
 fn day_number_of(date: &str) -> Option<i64> {
     let mut parts = date.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     let (y, m) = if month <= 2 {
@@ -223,13 +256,18 @@ fn csv_field(value: &str) -> String {
 }
 
 /// Loads the history from `path`, using an empty history for missing or
-/// unreadable files.
+/// unreadable files. A corrupt file is kept aside as `<name>.bak` so the data
+/// is not destroyed, and legacy per-day session counters are migrated into
+/// the global last-session fields.
 fn load(path: &Path) -> History {
     let Ok(text) = fs::read_to_string(path) else {
         return History::default();
     };
     match serde_json::from_str::<History>(&text) {
-        Ok(history) => history,
+        Ok(mut history) => {
+            history.migrate_legacy_session_counters();
+            history
+        }
         Err(err) => {
             logger::warning(
                 "history",
@@ -238,13 +276,48 @@ fn load(path: &Path) -> History {
                     path.display()
                 ),
             );
+            let backup = path.with_extension("json.bak");
+            if let Err(rename_err) = fs::rename(path, &backup) {
+                logger::warning(
+                    "history",
+                    &format!(
+                        "could not back up the invalid history to {}: {rename_err}",
+                        backup.display()
+                    ),
+                );
+            }
             History::default()
         }
     }
 }
 
+impl History {
+    /// Moves legacy per-day session counters into the global last-session
+    /// fields (the most recent day wins) and clears the per-day copies.
+    fn migrate_legacy_session_counters(&mut self) {
+        if self.last_session_down_bytes.is_some() && self.last_session_up_bytes.is_some() {
+            return;
+        }
+        if let Some(last) = self.days.last() {
+            if self.last_session_down_bytes.is_none() {
+                self.last_session_down_bytes = last.session_down_bytes;
+            }
+            if self.last_session_up_bytes.is_none() {
+                self.last_session_up_bytes = last.session_up_bytes;
+            }
+        }
+        for day in &mut self.days {
+            day.session_down_bytes = None;
+            day.session_up_bytes = None;
+        }
+    }
+}
+
 /// Writes the history in one step, leaving the old file intact on failure.
+/// The staging file is fsync'd before the rename so a power loss cannot leave
+/// a renamed-but-empty file behind.
 fn save(history: &History, path: &Path) {
+    use std::io::Write;
     let staging = path.with_extension("json.tmp");
     let text = match serde_json::to_string_pretty(history) {
         Ok(text) => text,
@@ -256,7 +329,12 @@ fn save(history: &History, path: &Path) {
             return;
         }
     };
-    if let Err(err) = fs::write(&staging, text) {
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
         logger::error(
             "history",
             &format!("failed to save history via {}: {err}", staging.display()),
@@ -312,15 +390,35 @@ pub fn summary() -> String {
     guard.0.summary(now_epoch())
 }
 
-/// Writes the full history as CSV to `path`.
+/// Writes the full history as CSV to `path`, atomically via a staging file.
 ///
 /// # Errors
 /// Returns the I/O error when the file cannot be written.
 pub fn export_csv(path: &Path) -> Result<(), String> {
+    use std::io::Write;
     let mut guard = store().lock().unwrap_or_else(|err| err.into_inner());
     let (history, _, _) = &mut *guard;
     let csv = history.to_csv();
-    fs::write(path, csv).map_err(|err| format!("could not write {}: {err}", path.display()))
+    drop(guard);
+    let staging = path.with_extension("csv.tmp");
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&staging)
+            .map_err(|err| format!("could not write {}: {err}", staging.display()))?;
+        file.write_all(csv.as_bytes())
+            .map_err(|err| format!("could not write {}: {err}", staging.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("could not flush {}: {err}", staging.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&staging);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&staging, path) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("could not replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 /// Saves any unsaved records; called on shutdown and before exports.
@@ -418,10 +516,59 @@ mod tests {
             );
         }
         let (down, _) = history.recent_total(7, base + 9.0 * 86_400.0);
-        // Days 3..=9 (7 days ending today): 4+5+6+7+8+9+10 = 49 MB.
-        assert_eq!(down, 49_000_000);
+        // Days 3..=9 (7 days ending today): each day only the 1 MB delta that
+        // actually arrived on it, not the whole session counter.
+        assert_eq!(down, 7_000_000);
         let (down_all, _) = history.recent_total(30, base + 9.0 * 86_400.0);
-        assert_eq!(down_all, 55_000_000);
+        assert_eq!(down_all, 10_000_000);
+    }
+
+    #[test]
+    fn a_midnight_rollover_counts_only_the_new_days_traffic() {
+        let mut history = History::default();
+        let day1 = 1_796_083_200.0; // 2026-12-01T00:00:00Z
+                                    // Session grows to 500 MB on day 1...
+        history.record_session_bytes(500_000_000, 100_000_000, day1 + 86_000.0);
+        // ...and 100 MB more after midnight.
+        history.record_session_bytes(600_000_000, 120_000_000, day1 + 86_500.0);
+        let (d1, u1) = history.day_total(day1).unwrap();
+        let (d2, u2) = history.day_total(day1 + 86_400.0).unwrap();
+        assert_eq!((d1, u1), (500_000_000, 100_000_000));
+        assert_eq!((d2, u2), (100_000_000, 20_000_000));
+        // The whole history still sums to the session total, with no double count.
+        let (total_down, _) = history.recent_total(30, day1 + 86_400.0);
+        assert_eq!(total_down, 600_000_000);
+    }
+
+    #[test]
+    fn legacy_per_day_session_counters_migrate_into_the_global_fields() {
+        // A v2.3-early file stored the session counters per day.
+        let legacy = r#"{
+            "days": [
+                {"date": "2026-11-30", "down_bytes": 1000, "up_bytes": 100,
+                 "session_down_bytes": 1000, "session_up_bytes": 100},
+                {"date": "2026-12-01", "down_bytes": 2500, "up_bytes": 250,
+                 "session_down_bytes": 2500, "session_up_bytes": 250}
+            ],
+            "speedtests": []
+        }"#;
+        let path = std::env::temp_dir().join(format!("netspeed-legacy-{}", std::process::id()));
+        std::fs::write(&path, legacy).unwrap();
+        let history = load(&path);
+        // The most recent day's counters become the global baseline...
+        assert_eq!(history.last_session_down_bytes, Some(2500));
+        assert_eq!(history.last_session_up_bytes, Some(250));
+        // ...so the next record only credits its delta, even on a new day.
+        let mut history = history;
+        history.record_session_bytes(3000, 300, 1_796_169_600.0); // 2026-12-02
+        let (down, _) = history.day_total(1_796_169_600.0).unwrap();
+        assert_eq!(down, 500);
+        // And the legacy per-day fields are gone after the next save (the
+        // global field is "last_session_down_bytes", which does not match the
+        // quoted per-day key).
+        let saved = serde_json::to_string(&history).unwrap();
+        assert!(!saved.contains("\"session_down_bytes\":"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -469,11 +616,13 @@ mod tests {
         assert_eq!(restored.speedtests.len(), 1);
         assert_eq!(restored.speedtests[0].down_mbps, 42.0);
 
-        // A corrupt file loads as an empty history instead of failing.
+        // A corrupt file loads as an empty history instead of failing, and is
+        // kept aside as a backup rather than destroyed.
         fs::write(&path, "{not json").unwrap();
         assert_eq!(load(&path).days.len(), 0);
+        assert!(path.with_extension("json.bak").exists());
 
-        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("json.bak")).unwrap();
         fs::remove_dir(&directory).unwrap();
     }
 
@@ -486,5 +635,12 @@ mod tests {
         assert_eq!(day_number_of("2026-12-32"), None);
         assert_eq!(day_number_of("not-a-date"), None);
         assert_eq!(day_number_of("2026-12-01x"), None);
+        // Impossible dates are rejected, including non-leap-century Feb 29.
+        assert_eq!(day_number_of("2026-02-30"), None);
+        assert_eq!(day_number_of("2026-02-29"), None);
+        assert_eq!(day_number_of("1900-02-29"), None);
+        assert_eq!(day_number_of("2000-02-29"), Some(11_016));
+        assert_eq!(day_number_of("2026-00-10"), None);
+        assert_eq!(day_number_of("2026-12-00"), None);
     }
 }

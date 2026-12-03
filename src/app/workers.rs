@@ -1,6 +1,9 @@
 //! Background workers: speedtests, update checks/downloads and CSV export.
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -11,8 +14,8 @@ use super::menus::state_controller;
 use super::render::render;
 use super::{shutdown, state_slot};
 use super::{
-    SPEEDTEST_INTERVAL_SEC, SPEEDTEST_RETRY_SEC, UPDATE_CHECK_INTERVAL_SEC, UPDATE_CHECK_RETRY_SEC,
-    WM_APP_SPEEDTEST, WM_APP_UPDATE_CHECK, WM_APP_UPDATE_DOWNLOAD,
+    update_check_jitter, SPEEDTEST_INTERVAL_SEC, SPEEDTEST_RETRY_SEC, UPDATE_CHECK_INTERVAL_SEC,
+    UPDATE_CHECK_RETRY_SEC, WM_APP_SPEEDTEST, WM_APP_UPDATE_CHECK, WM_APP_UPDATE_DOWNLOAD,
 };
 use crate::clock::now_epoch;
 use crate::config;
@@ -22,6 +25,9 @@ use crate::speedtest::{self, SpeedtestResult};
 use crate::update::{self, UpdateCheck, UpdateInfo};
 use crate::win::gdi::to_wide;
 use crate::win::tray::Balloon;
+
+/// How long a relaunched update must stay alive before the swap is trusted.
+const UPDATE_LAUNCH_GRACE_SEC: u64 = 8;
 
 /// Starts a speedtest on a worker thread.
 pub(crate) fn start_speedtest(manual: bool) {
@@ -51,17 +57,25 @@ pub(crate) fn start_speedtest(manual: bool) {
     let spawned = std::thread::Builder::new()
         .name("speedtest-worker".to_string())
         .spawn(move || {
-            let outcome = speedtest::measure_speed(&endpoint);
+            // A panicking worker must still publish a result, or the UI would
+            // wait forever with `speedtest_running` stuck on.
+            let outcome = catch_unwind(AssertUnwindSafe(|| speedtest::measure_speed(&endpoint)));
             let result = match outcome {
-                Ok(result) => Some(result),
-                Err(err) => {
+                Ok(Ok(result)) => Some(result),
+                Ok(Err(err)) => {
                     logger::error("speedtest", &format!("speedtest run failed: {err}"));
+                    None
+                }
+                Err(_) => {
+                    logger::error("speedtest", "the speedtest worker panicked");
                     None
                 }
             };
             *pending_result()
                 .lock()
                 .unwrap_or_else(|err| err.into_inner()) = result;
+            // SAFETY: `handle` is the controller window created on the UI thread,
+            // and `PostMessageW` safely queues a message across threads.
             unsafe {
                 let _ = PostMessageW(
                     HWND(handle as *mut c_void),
@@ -168,7 +182,13 @@ pub(crate) fn start_update_check(manual: bool) {
     let spawned = std::thread::Builder::new()
         .name("update-check-worker".to_string())
         .spawn(move || {
-            let outcome = update::check_for_update();
+            // A panicking worker must still publish a result, or the UI would
+            // wait forever with `update_check_running` stuck on.
+            let outcome = catch_unwind(AssertUnwindSafe(update::check_for_update));
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(_) => Err("the update check worker panicked".to_string()),
+            };
             *pending_update_check()
                 .lock()
                 .unwrap_or_else(|err| err.into_inner()) = Some(outcome);
@@ -189,7 +209,8 @@ pub(crate) fn start_update_check(manual: bool) {
         if let Some(state) = guard.as_mut() {
             state.update_check_running = false;
             state.update_check_manual = false;
-            state.update_check_next_due = now_epoch() + UPDATE_CHECK_RETRY_SEC;
+            state.update_check_next_due =
+                now_epoch() + UPDATE_CHECK_RETRY_SEC + update_check_jitter(now_epoch());
         }
     }
 }
@@ -217,18 +238,21 @@ pub(crate) fn finish_update_check(outcome: Result<UpdateCheck, String>) {
                     ));
                 }
                 state.available_update = Some(info.clone());
-                state.update_check_next_due = now_epoch() + UPDATE_CHECK_INTERVAL_SEC;
+                state.update_check_next_due =
+                    now_epoch() + UPDATE_CHECK_INTERVAL_SEC + update_check_jitter(now_epoch());
                 manual.then_some(Ok(Some(info)))
             }
             Ok(UpdateCheck::UpToDate) => {
                 logger::info("update", "application is up to date");
                 state.available_update = None;
-                state.update_check_next_due = now_epoch() + UPDATE_CHECK_INTERVAL_SEC;
+                state.update_check_next_due =
+                    now_epoch() + UPDATE_CHECK_INTERVAL_SEC + update_check_jitter(now_epoch());
                 manual.then_some(Ok(None))
             }
             Err(err) => {
                 logger::warning("update", &err);
-                state.update_check_next_due = now_epoch() + UPDATE_CHECK_RETRY_SEC;
+                state.update_check_next_due =
+                    now_epoch() + UPDATE_CHECK_RETRY_SEC + update_check_jitter(now_epoch());
                 manual.then_some(Err(err))
             }
         };
@@ -322,7 +346,12 @@ pub(crate) fn open_release_page(url: &str) {
 }
 
 /// The result of an update download worker.
-type DownloadOutcome = Result<Vec<u8>, String>;
+pub(crate) enum DownloadOutcome {
+    /// The payload was checksum-verified and swapped in; it runs on next launch.
+    Staged { version: String },
+    /// Anything that went wrong, as a user-presentable message.
+    Failed(String),
+}
 
 /// Shared slot for a worker's update download, read on completion notification.
 pub(crate) fn pending_update_download() -> &'static Mutex<Option<DownloadOutcome>> {
@@ -330,9 +359,18 @@ pub(crate) fn pending_update_download() -> &'static Mutex<Option<DownloadOutcome
     RESULT.get_or_init(|| Mutex::new(None))
 }
 
-/// Downloads the available release asset on a worker thread.
+/// What the download worker needs, captured before the thread starts.
+struct DownloadJob {
+    url: String,
+    sha256: Option<String>,
+    version: String,
+}
+
+/// Downloads the available release asset on a worker thread. The checksum
+/// verification and the file swap also run on that worker, so the UI thread
+/// never blocks on network or disk I/O.
 pub(crate) fn start_update_download() {
-    let (controller, url, version) = {
+    let (controller, job) = {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         let Some(state) = guard.as_mut() else {
             return;
@@ -347,14 +385,27 @@ pub(crate) fn start_update_download() {
             return;
         };
         state.update_download_running = true;
-        (state.controller, asset.url.clone(), info.version.clone())
+        (
+            state.controller,
+            DownloadJob {
+                url: asset.url.clone(),
+                sha256: asset.sha256.clone(),
+                version: info.version.clone(),
+            },
+        )
     };
-    logger::info("update", &format!("downloading update v{version}"));
+    let exe = update::current_exe_path();
+    logger::info("update", &format!("downloading update v{}", job.version));
     let handle = controller.0 as isize;
     let spawned = std::thread::Builder::new()
         .name("update-download-worker".to_string())
         .spawn(move || {
-            let outcome = update::download_file(&url, update::MAX_UPDATE_BYTES);
+            // A panicking worker must still publish a result, or the UI would
+            // wait forever with `update_download_running` stuck on.
+            let outcome = catch_unwind(AssertUnwindSafe(|| download_and_stage(&exe, &job)))
+                .unwrap_or_else(|_| {
+                    DownloadOutcome::Failed("the update download worker panicked".to_string())
+                });
             *pending_update_download()
                 .lock()
                 .unwrap_or_else(|err| err.into_inner()) = Some(outcome);
@@ -377,38 +428,50 @@ pub(crate) fn start_update_download() {
     }
 }
 
-/// Applies a finished update download, staging it for the next launch.
+/// Downloads the asset, verifies its published SHA-256 and swaps it into
+/// place. Runs on the download worker thread, never on the UI thread.
+fn download_and_stage(exe: &Option<PathBuf>, job: &DownloadJob) -> DownloadOutcome {
+    let Some(exe) = exe else {
+        return DownloadOutcome::Failed("could not locate the running executable".to_string());
+    };
+    let Some(sha256) = &job.sha256 else {
+        return DownloadOutcome::Failed(
+            "the release asset has no published checksum; refusing to download it".to_string(),
+        );
+    };
+    let bytes = match update::download_file(&job.url, update::MAX_UPDATE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => return DownloadOutcome::Failed(err),
+    };
+    if let Err(err) = update::verify_sha256(&bytes, sha256) {
+        return DownloadOutcome::Failed(err);
+    }
+    match update::stage_and_swap(exe, &bytes) {
+        Ok(()) => DownloadOutcome::Staged {
+            version: job.version.clone(),
+        },
+        Err(err) => DownloadOutcome::Failed(err),
+    }
+}
+
+/// Applies a finished update download: only state and dialogs happen here.
 pub(crate) fn finish_update_download(outcome: DownloadOutcome) {
-    let (version, bytes, error) = {
+    let (version, apply_result) = {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         let Some(state) = guard.as_mut() else {
             return;
         };
         state.update_download_running = false;
-        let version = state
-            .available_update
-            .as_ref()
-            .map(|info| info.version.clone())
-            .unwrap_or_default();
-        match outcome {
-            Ok(bytes) => (version, Some(bytes), None),
-            Err(err) => (version, None, Some(err)),
+        match &outcome {
+            DownloadOutcome::Staged { version } => {
+                state.staged_update = Some(version.clone());
+                (
+                    version.clone(),
+                    Ok(format!("Update v{version} is staged for the next launch.")),
+                )
+            }
+            DownloadOutcome::Failed(err) => (String::new(), Err(err.clone())),
         }
-    };
-    // File I/O happens without the state lock held.
-    let apply_result = match (bytes, error) {
-        (Some(bytes), _) => match update::current_exe_path() {
-            Some(exe) => update::stage_and_swap(&exe, &bytes).map(|()| {
-                let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
-                if let Some(state) = guard.as_mut() {
-                    state.staged_update = Some(version.clone());
-                }
-                format!("Update v{version} is staged for the next launch.")
-            }),
-            None => Err("could not locate the running executable".to_string()),
-        },
-        (None, Some(err)) => Err(err),
-        (None, None) => Err("download failed".to_string()),
     };
     match apply_result {
         Ok(message) => {
@@ -454,6 +517,10 @@ pub(crate) fn finish_update_download(outcome: DownloadOutcome) {
 }
 
 /// Relaunches the (already swapped-in) executable and quits this copy.
+///
+/// The relaunch is watched for a short grace window: if the new copy exits
+/// during startup, the swap is rolled back and this (working) copy keeps
+/// running instead of quitting.
 pub(crate) fn restart_for_update() {
     match update::current_exe_path() {
         Some(exe) => {
@@ -461,11 +528,17 @@ pub(crate) fn restart_for_update() {
             // so the relaunch is not rejected as a duplicate.
             crate::release_single_instance();
             match std::process::Command::new(&exe).spawn() {
-                Ok(_) => {
-                    logger::info("update", "restarting onto the staged update");
-                    shutdown();
-                    unsafe {
-                        PostQuitMessage(0);
+                Ok(child) => {
+                    if wait_for_update_launch(child) {
+                        logger::info("update", "restarting onto the staged update");
+                        shutdown();
+                        unsafe {
+                            PostQuitMessage(0);
+                        }
+                    } else {
+                        // The updated copy died during startup: undo the swap
+                        // and keep this copy running.
+                        rollback_failed_update();
                     }
                 }
                 Err(err) => {
@@ -501,13 +574,78 @@ pub(crate) fn restart_for_update() {
     }
 }
 
+/// Waits for the relaunched update to survive its startup grace window.
+///
+/// Returns `true` when the new copy is still alive after
+/// [`UPDATE_LAUNCH_GRACE_SEC`], meaning the swap can be trusted. Runs on the
+/// UI thread while the app is restarting anyway, so the brief wait is free.
+fn wait_for_update_launch(mut child: std::process::Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(UPDATE_LAUNCH_GRACE_SEC);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                logger::warning(
+                    "update",
+                    &format!("the updated executable exited during startup ({status})"),
+                );
+                return false;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(err) => {
+                // The child cannot be watched; trust the swap — the backup is
+                // cleaned up on the new copy's next successful start anyway.
+                logger::warning(
+                    "update",
+                    &format!("could not watch the relaunched process: {err}"),
+                );
+                return true;
+            }
+        }
+    }
+}
+
+/// Restores the previous executable after the updated copy failed to start.
+pub(crate) fn rollback_failed_update() {
+    let Some(exe) = update::current_exe_path() else {
+        return;
+    };
+    let backup = exe.with_extension("old");
+    if !backup.exists() {
+        return;
+    }
+    logger::warning("update", "rolling back to the previous executable");
+    crate::reclaim_single_instance();
+    // Windows refuses to rename over an existing file.
+    let _ = std::fs::remove_file(&exe);
+    match std::fs::rename(&backup, &exe) {
+        Ok(()) => logger::info(
+            "update",
+            "restored the previous executable after a failed update",
+        ),
+        Err(err) => logger::error(
+            "update",
+            &format!("could not restore {}: {err}", backup.display()),
+        ),
+    }
+    let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(state) = guard.as_mut() {
+        state.staged_update = None;
+    }
+}
+
 /// Asks for a destination file and exports the persistent history as CSV.
 pub(crate) fn export_history_csv() {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    let mut file = [0u16; 260];
+    // Long paths are supported; a MAX_PATH buffer would silently fail them.
+    let mut file = [0u16; 4096];
     let default_name: Vec<u16> = "netspeed-history.csv"
         .encode_utf16()
         .chain(Some(0))
@@ -517,6 +655,7 @@ pub(crate) fn export_history_csv() {
         .encode_utf16()
         .collect();
     let dialog_title = to_wide("Export history as CSV");
+    let def_ext: Vec<u16> = "csv".encode_utf16().chain(Some(0)).collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: state_controller(),
@@ -525,6 +664,8 @@ pub(crate) fn export_history_csv() {
         lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrTitle: PCWSTR(dialog_title.as_ptr()),
+        // The dialog appends this extension when the user leaves it off.
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
         Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
@@ -534,7 +675,11 @@ pub(crate) fn export_history_csv() {
         return;
     }
     let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&file[..end]));
+    let mut path = std::path::PathBuf::from(String::from_utf16_lossy(&file[..end]));
+    // Belt and braces: never write an extensionless export.
+    if path.extension().is_none() {
+        path.set_extension("csv");
+    }
     history::flush();
     match history::export_csv(&path) {
         Ok(()) => {

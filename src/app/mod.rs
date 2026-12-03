@@ -93,6 +93,15 @@ const UPDATE_CHECK_INTERVAL_SEC: f64 = 12.0 * 60.0 * 60.0;
 const UPDATE_CHECK_STARTUP_GRACE_SEC: f64 = 30.0;
 /// Delay before retrying a failed automatic GitHub release check.
 const UPDATE_CHECK_RETRY_SEC: f64 = 60.0 * 60.0;
+/// Upper bound of the random jitter added to every update-check schedule, so
+/// all installs do not phone home at the same moment.
+const UPDATE_CHECK_JITTER_SEC: f64 = 10.0 * 60.0;
+
+/// A small per-process jitter for the update-check schedule, in seconds.
+pub(crate) fn update_check_jitter(now: f64) -> f64 {
+    let mix = (now as u64) ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mix >> 58) as f64 / 64.0) * UPDATE_CHECK_JITTER_SEC
+}
 /// Identifier of the global hotkey registration.
 const HOTKEY_ID: i32 = 1;
 
@@ -352,9 +361,9 @@ pub fn run() -> Result<(), String> {
     let notify_probe_failure = config::notify_probe_failure();
     let notify_speed_below = config::notify_speed_below_mbps();
     let self_update = config::self_update_enabled();
-    // A previous self-update leaves a renamed copy behind; clear it once the
-    // new executable is running.
-    update::cleanup_stale_backup();
+    // Recover from an interrupted update swap and clear leftovers from a
+    // previous self-update now that this executable is running.
+    update::cleanup_after_update();
 
     let height = 48;
     let fonts = Fonts::for_dpi(96, layout == DisplayLayout::SingleLine, height)
@@ -410,7 +419,9 @@ pub fn run() -> Result<(), String> {
             .unwrap_or_default(),
         update_check_running: false,
         update_check_manual: false,
-        update_check_next_due: now_epoch() + UPDATE_CHECK_STARTUP_GRACE_SEC,
+        update_check_next_due: now_epoch()
+            + UPDATE_CHECK_STARTUP_GRACE_SEC
+            + update_check_jitter(now_epoch()),
         available_update: None,
         graph: TrafficGraph::new(f64::from(graph_window_sec)),
         fonts: Some(fonts),

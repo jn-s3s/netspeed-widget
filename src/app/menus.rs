@@ -191,8 +191,17 @@ pub(crate) fn change_speed_threshold() {
             match input.parse::<f64>() {
                 // Keep the raw text so the persisted threshold is not rounded
                 // to one decimal; the menu label rounds only for display.
-                Ok(value) if value.is_finite() && value > 0.0 => Ok(input.to_string()),
-                _ => Err("enter a positive number of Mbps, or leave empty to disable".to_string()),
+                Ok(value)
+                    if value.is_finite()
+                        && value > 0.0
+                        && value <= config::MAX_NOTIFY_SPEED_MBPS =>
+                {
+                    Ok(input.to_string())
+                }
+                _ => Err(format!(
+                    "enter a positive number of Mbps up to {:.0}, or leave empty to disable",
+                    config::MAX_NOTIFY_SPEED_MBPS
+                )),
             }
         },
     );
@@ -248,7 +257,12 @@ pub(crate) fn build_menu(state: &mut AppState) -> Vec<MenuEntry> {
                 id: CMD_RESTART_FOR_UPDATE,
                 label: format!("Restart to apply v{version}"),
             });
-        } else if state.self_update && info.asset.is_some() {
+        } else if state.self_update
+            && info
+                .asset
+                .as_ref()
+                .is_some_and(|asset| asset.sha256.is_some())
+        {
             if state.update_download_running {
                 entries.push(MenuEntry::Disabled {
                     label: "Downloading update…".to_string(),

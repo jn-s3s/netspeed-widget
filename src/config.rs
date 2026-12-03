@@ -35,6 +35,8 @@ pub const DEFAULT_SPEEDTEST_ENDPOINT: &str = "https://speed.cloudflare.com";
 pub const HISTORY_DAYS_KEPT: usize = 90;
 /// How many speedtest results are kept in the history log.
 pub const HISTORY_SPEEDTESTS_KEPT: usize = 50;
+/// Largest accepted download-speed alert threshold, in Mbps (100 Gbps).
+pub const MAX_NOTIFY_SPEED_MBPS: f64 = 100_000.0;
 
 /// Where the widget sits inside the taskbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -378,7 +380,10 @@ fn load(path: &std::path::Path) -> Result<Config, String> {
 }
 
 /// Writes the settings in one step, leaving the old file intact on failure.
+/// The staging file is fsync'd before the rename so a power loss cannot leave
+/// a renamed-but-empty file behind.
 fn save(config: &Config, path: &std::path::Path) {
+    use std::io::Write;
     let staging = path.with_extension("json.tmp");
     let text = match serde_json::to_string_pretty(config) {
         Ok(text) => text,
@@ -387,7 +392,12 @@ fn save(config: &Config, path: &std::path::Path) {
             return;
         }
     };
-    if let Err(err) = fs::write(&staging, text) {
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
         logger::error(
             "config",
             &format!("failed to save config via {}: {err}", staging.display()),
@@ -670,17 +680,23 @@ pub fn set_notify_probe_failure(value: bool) {
     mutate(|config| config.notify_probe_failure = value);
 }
 
+/// Whether a threshold is a usable Mbps value: finite, positive and capped so
+/// an absurd value cannot alert at every speed.
+fn valid_speed_threshold(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value <= MAX_NOTIFY_SPEED_MBPS
+}
+
 /// The download speed below which a notification fires, if configured.
 pub fn notify_speed_below_mbps() -> Option<f64> {
     let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
     guard
         .notify_speed_below_mbps
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| valid_speed_threshold(*value))
 }
 
 /// Persists the download-speed notification threshold; `None` disables it.
 pub fn set_notify_speed_below_mbps(value: Option<f64>) {
-    mutate(|config| config.notify_speed_below_mbps = value.filter(|v| v.is_finite() && *v > 0.0));
+    mutate(|config| config.notify_speed_below_mbps = value.filter(|v| valid_speed_threshold(*v)));
 }
 
 /// Returns whether in-app self-updates are offered.
@@ -835,7 +851,7 @@ mod tests {
 
         // Mistyped or out-of-range values never survive a save round trip.
         let messy: Config = serde_json::from_str(
-            r#"{"probe_port":"https","graph_window_sec":45,"notify_speed_below_mbps":"fast","notifications":"no"}"#,
+            r#"{"probe_port":"https","graph_window_sec":45,"notify_speed_below_mbps":"fast","notifications":"no","notify_speed_below_mbps2":0}"#,
         )
         .unwrap();
         assert_eq!(messy.probe_port, None);
@@ -843,6 +859,17 @@ mod tests {
         assert_eq!(messy.graph_window_sec, Some(45));
         assert_eq!(messy.notify_speed_below_mbps, None);
         assert!(messy.notifications);
+
+        // An absurd threshold (1e9 Mbps would alert at any speed) is stored
+        // raw but always rejected by the validating getter/setter filter.
+        let huge: Config = serde_json::from_str(r#"{"notify_speed_below_mbps":1e9}"#).unwrap();
+        assert_eq!(huge.notify_speed_below_mbps, Some(1e9));
+        assert!(!valid_speed_threshold(1e9));
+        assert!(valid_speed_threshold(10.5));
+        assert!(!valid_speed_threshold(0.0));
+        assert!(!valid_speed_threshold(-1.0));
+        assert!(!valid_speed_threshold(f64::NAN));
+        assert!(!valid_speed_threshold(f64::INFINITY));
 
         // An old config receives defaults for every new option.
         let old: Config = serde_json::from_str(r#"{"theme":"Ocean"}"#).unwrap();

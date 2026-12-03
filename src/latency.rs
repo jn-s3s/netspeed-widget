@@ -51,11 +51,16 @@ pub fn validate_probe_target(host: &str, port: u16) -> Result<(String, u16), Str
 }
 
 /// Resolves a probe target to a socket address, preferring IP literals.
+/// Bracketed IPv6 literals (`[::1]`) are unwrapped before parsing.
 fn resolve_target(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
-    (host, port).to_socket_addrs().ok()?.next()
+    (bare, port).to_socket_addrs().ok()?.next()
 }
 
 /// One latency measurement.
@@ -420,6 +425,13 @@ mod tests {
             address,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
         );
+        // Bracketed IPv6 literals resolve too.
+        let v6 = resolve_target("[::1]", 443).unwrap();
+        assert_eq!(
+            v6,
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 443)
+        );
+        assert!(validate_probe_target("[::1]", 443).is_ok());
     }
 
     #[test]

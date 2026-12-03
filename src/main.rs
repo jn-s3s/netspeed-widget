@@ -57,12 +57,20 @@ pub fn release_single_instance() {
 /// Re-claims the single-instance mutex after a failed update relaunch, so a
 /// second copy still cannot start while this one keeps running.
 pub fn reclaim_single_instance() {
-    if let Ok(mutex) = claim_single_instance() {
-        INSTANCE_LOCK
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .replace(mutex);
+    match claim_single_instance() {
+        Ok(mutex) => {
+            INSTANCE_LOCK
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .replace(mutex);
+        }
+        Err(err) => {
+            logger::warning(
+                "app",
+                &format!("could not re-claim the single-instance mutex: {err}"),
+            );
+        }
     }
 }
 

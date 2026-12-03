@@ -17,11 +17,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowRect, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG,
-    SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    GetWindowRect, IsChild, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::hotkey;
@@ -69,6 +69,7 @@ pub fn capture(
         accept,
     });
 
+    // SAFETY: A null module name returns this process's module handle.
     let hinstance = unsafe { GetModuleHandleW(PCWSTR::null()) }
         .map_err(|err| {
             crate::logger::error("hotkey", &format!("could not load dialog module: {err}"));
@@ -78,6 +79,7 @@ pub fn capture(
     let title = to_wide("Set hotkey");
     let class = to_wide(CLASS_NAME);
     let state_pointer = &mut *state as *mut DialogState;
+    // SAFETY: parent is a live window handle (or null, which is allowed).
     let dpi = unsafe { GetDpiForWindow(parent) }.max(96) as i32;
 
     unsafe {
@@ -262,7 +264,11 @@ unsafe extern "system" fn dialog_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Closing a dialog must not terminate the application's message loop.
+            // SAFETY: hwnd is the dialog being destroyed on its owning thread;
+            // clearing the userdata stops the procedure from dereferencing the
+            // boxed state after the caller drops it. Closing a dialog must not
+            // terminate the application's message loop.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -305,6 +311,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
         with_state(hwnd, |state| {
             state.result = None;
         });
+        // SAFETY: hwnd is the live capture dialog on its owning UI thread.
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -318,6 +325,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
                 with_state(hwnd, |state| {
                     state.message = format!("Unavailable: {reason}");
                 });
+                // SAFETY: hwnd is the live capture dialog on its owning UI thread.
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -326,6 +334,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
             with_state(hwnd, |state| {
                 state.result = Some(combo);
             });
+            // SAFETY: hwnd is the live capture dialog on its owning UI thread.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -348,6 +357,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
             }
         }
     });
+    // SAFETY: hwnd is the live capture dialog on its owning UI thread.
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -410,6 +420,7 @@ pub fn prompt_text(
         edit: HWND::default(),
     });
 
+    // SAFETY: A null module name returns this process's module handle.
     let Ok(hinstance) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
         return None;
     };
@@ -417,6 +428,7 @@ pub fn prompt_text(
     let title_wide = to_wide(title);
     let class = to_wide(TEXT_CLASS);
     let state_pointer = &mut *state as *mut TextDialogState;
+    // SAFETY: parent is a live window handle (or null, which is allowed).
     let dpi = unsafe { GetDpiForWindow(parent) }.max(96) as i32;
     let scale = dpi / 96;
 
@@ -444,7 +456,7 @@ pub fn prompt_text(
         // in the loop below before dispatching.
         let edit_class = to_wide("EDIT");
         let initial = to_wide(current);
-        let edit = CreateWindowExW(
+        let edit = match CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             PCWSTR(edit_class.as_ptr()),
             PCWSTR(initial.as_ptr()),
@@ -463,8 +475,22 @@ pub fn prompt_text(
             windows::Win32::UI::WindowsAndMessaging::HMENU(std::ptr::without_provenance_mut(1)),
             None,
             None,
-        )
-        .ok()?;
+        ) {
+            Ok(edit) => edit,
+            Err(err) => {
+                crate::logger::error(
+                    "dialog",
+                    &format!("could not create the edit control: {err}"),
+                );
+                // SAFETY: hwnd is the dialog created above on this thread (the outer
+                // unsafe block covers these calls). Clearing GWLP_USERDATA before
+                // destroying the window keeps the procedure from dereferencing the
+                // boxed state once this function returns and drops it.
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+        };
         {
             let pointer =
                 windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
@@ -496,7 +522,12 @@ pub fn prompt_text(
                 let _ = DestroyWindow(hwnd);
                 break;
             }
-            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+            // Only intercept Enter/Esc for the dialog itself or its children,
+            // never for another window on this thread.
+            // SAFETY: hwnd is the dialog created above; msg.hwnd is a live window
+            // handle supplied by GetMessageW. The outer unsafe block covers the call.
+            let to_dialog = msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool();
+            if to_dialog && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
                 let vk = msg.wParam.0 as u32;
                 if vk == VK_RETURN {
                     apply_text_input(hwnd);
@@ -504,6 +535,8 @@ pub fn prompt_text(
                 }
                 if vk == VK_ESCAPE {
                     with_text_state(hwnd, |state| state.result = None);
+                    // SAFETY: hwnd is the live dialog on its owning UI thread (the
+                    // outer unsafe block covers the call).
                     let _ = DestroyWindow(hwnd);
                     continue;
                 }
@@ -624,7 +657,13 @@ unsafe extern "system" fn text_dialog_proc(
             }
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY => {
+            // SAFETY: hwnd is the dialog being destroyed on its owning thread;
+            // clearing the userdata stops the procedure from dereferencing the
+            // boxed state after the caller drops it.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
             // SAFETY: WM_DPICHANGED supplies a RECT valid for this callback.
             let suggested = unsafe { &*(lparam.0 as *const RECT) };

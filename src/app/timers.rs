@@ -67,7 +67,10 @@ pub(crate) fn tick(timer: usize) {
                                     && preferred.is_some_and(|wanted| wanted.hwnd == bar.hwnd)
                             }),
                         !state.speedtest_running && now >= state.speedtest_next_due,
-                        !state.update_check_running && now >= state.update_check_next_due,
+                        // Automatic checks only run while self-updates are offered.
+                        state.self_update
+                            && !state.update_check_running
+                            && now >= state.update_check_next_due,
                     ),
                     None => return,
                 }
