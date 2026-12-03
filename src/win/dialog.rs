@@ -17,11 +17,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowRect, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG,
-    SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    GetWindowRect, IsChild, IsWindow, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage, GWLP_USERDATA,
+    HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::hotkey;
@@ -69,6 +69,7 @@ pub fn capture(
         accept,
     });
 
+    // SAFETY: A null module name returns this process's module handle.
     let hinstance = unsafe { GetModuleHandleW(PCWSTR::null()) }
         .map_err(|err| {
             crate::logger::error("hotkey", &format!("could not load dialog module: {err}"));
@@ -78,6 +79,7 @@ pub fn capture(
     let title = to_wide("Set hotkey");
     let class = to_wide(CLASS_NAME);
     let state_pointer = &mut *state as *mut DialogState;
+    // SAFETY: parent is a live window handle (or null, which is allowed).
     let dpi = unsafe { GetDpiForWindow(parent) }.max(96) as i32;
 
     unsafe {
@@ -262,7 +264,11 @@ unsafe extern "system" fn dialog_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Closing a dialog must not terminate the application's message loop.
+            // SAFETY: hwnd is the dialog being destroyed on its owning thread;
+            // clearing the userdata stops the procedure from dereferencing the
+            // boxed state after the caller drops it. Closing a dialog must not
+            // terminate the application's message loop.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -305,6 +311,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
         with_state(hwnd, |state| {
             state.result = None;
         });
+        // SAFETY: hwnd is the live capture dialog on its owning UI thread.
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -318,6 +325,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
                 with_state(hwnd, |state| {
                     state.message = format!("Unavailable: {reason}");
                 });
+                // SAFETY: hwnd is the live capture dialog on its owning UI thread.
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -326,6 +334,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
             with_state(hwnd, |state| {
                 state.result = Some(combo);
             });
+            // SAFETY: hwnd is the live capture dialog on its owning UI thread.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -348,6 +357,7 @@ fn handle_key(hwnd: HWND, vk: u32) {
             }
         }
     });
+    // SAFETY: hwnd is the live capture dialog on its owning UI thread.
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -371,6 +381,319 @@ fn with_state<R>(hwnd: HWND, operation: impl FnOnce(&mut DialogState) -> R) -> O
             None
         } else {
             Some(operation(&mut *(pointer as *mut DialogState)))
+        }
+    }
+}
+
+const TEXT_CLASS: &str = "NetSpeedTextDialog";
+const TEXT_DIALOG_WIDTH: i32 = 460;
+const TEXT_DIALOG_HEIGHT: i32 = 210;
+
+/// State carried by the text-input dialog window.
+struct TextDialogState {
+    label: String,
+    message: String,
+    result: Option<String>,
+    validate: fn(&str) -> Result<String, String>,
+    edit: HWND,
+}
+
+/// Opens a modal single-line text dialog and returns the validated input.
+///
+/// `validate` returns the normalized value to store, or an error message shown
+/// in the dialog. Returns `None` when the user cancels with Esc or closes the
+/// window. An empty input is passed to `validate` as-is, so validators can
+/// treat it as "reset to default".
+pub fn prompt_text(
+    parent: HWND,
+    title: &str,
+    label: &str,
+    current: &str,
+    hint: &str,
+    validate: fn(&str) -> Result<String, String>,
+) -> Option<String> {
+    let mut state = Box::new(TextDialogState {
+        label: label.to_string(),
+        message: hint.to_string(),
+        result: None,
+        validate,
+        edit: HWND::default(),
+    });
+
+    // SAFETY: A null module name returns this process's module handle.
+    let Ok(hinstance) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
+        return None;
+    };
+    register_text_class(hinstance);
+    let title_wide = to_wide(title);
+    let class = to_wide(TEXT_CLASS);
+    let state_pointer = &mut *state as *mut TextDialogState;
+    // SAFETY: parent is a live window handle (or null, which is allowed).
+    let dpi = unsafe { GetDpiForWindow(parent) }.max(96) as i32;
+    let scale = dpi / 96;
+
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_VISIBLE.0),
+            0,
+            0,
+            TEXT_DIALOG_WIDTH * scale,
+            TEXT_DIALOG_HEIGHT * scale,
+            HWND::default(),
+            windows::Win32::UI::WindowsAndMessaging::HMENU::default(),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_pointer as isize);
+        center_on(hwnd, parent);
+        let _ = SetForegroundWindow(hwnd);
+
+        // The edit control receives keyboard focus; Enter/Esc are intercepted
+        // in the loop below before dispatching.
+        let edit_class = to_wide("EDIT");
+        let initial = to_wide(current);
+        let edit = match CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(edit_class.as_ptr()),
+            PCWSTR(initial.as_ptr()),
+            WINDOW_STYLE(
+                windows::Win32::UI::WindowsAndMessaging::WS_CHILD.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_TABSTOP.0
+                    | windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
+            ),
+            16 * scale,
+            56 * scale,
+            TEXT_DIALOG_WIDTH * scale - 32 * scale,
+            24 * scale,
+            hwnd,
+            // Child-window ID 1 of the edit control; the dialog proc ignores WM_COMMAND.
+            windows::Win32::UI::WindowsAndMessaging::HMENU(std::ptr::without_provenance_mut(1)),
+            None,
+            None,
+        ) {
+            Ok(edit) => edit,
+            Err(err) => {
+                crate::logger::error(
+                    "dialog",
+                    &format!("could not create the edit control: {err}"),
+                );
+                // SAFETY: hwnd is the dialog created above on this thread (the outer
+                // unsafe block covers these calls). Clearing GWLP_USERDATA before
+                // destroying the window keeps the procedure from dereferencing the
+                // boxed state once this function returns and drops it.
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+        };
+        {
+            let pointer =
+                windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                    as *mut TextDialogState;
+            if !pointer.is_null() {
+                (*pointer).edit = edit;
+            }
+        }
+        let font = Font::native("Segoe UI", 13 * scale, WEIGHT_NORMAL);
+        if let Some(font) = &font {
+            font.apply_to(edit);
+        }
+        // Select the current value so typing replaces it.
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            edit,
+            windows::Win32::UI::Controls::EM_SETSEL,
+            WPARAM(0),
+            LPARAM(-1),
+        );
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
+
+        let mut msg = MSG::default();
+        while IsWindow(hwnd).as_bool() {
+            let result = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if result.0 <= 0 {
+                if result.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                let _ = DestroyWindow(hwnd);
+                break;
+            }
+            // Only intercept Enter/Esc for the dialog itself or its children,
+            // never for another window on this thread.
+            // SAFETY: hwnd is the dialog created above; msg.hwnd is a live window
+            // handle supplied by GetMessageW. The outer unsafe block covers the call.
+            let to_dialog = msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool();
+            if to_dialog && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+                let vk = msg.wParam.0 as u32;
+                if vk == VK_RETURN {
+                    apply_text_input(hwnd);
+                    continue;
+                }
+                if vk == VK_ESCAPE {
+                    with_text_state(hwnd, |state| state.result = None);
+                    // SAFETY: hwnd is the live dialog on its owning UI thread (the
+                    // outer unsafe block covers the call).
+                    let _ = DestroyWindow(hwnd);
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    state.result.take()
+}
+
+/// What applying the edit content produced.
+enum TextOutcome {
+    Applied,
+    Rejected,
+    /// The edit control was already gone; just close.
+    Gone,
+}
+
+/// Applies the edit content through the validator, or shows the error.
+fn apply_text_input(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let outcome = with_text_state(hwnd, |state| {
+        let edit = state.edit;
+        let validate = state.validate;
+        if edit.is_invalid() {
+            return TextOutcome::Gone;
+        }
+        let mut buffer = [0u16; 1024];
+        // SAFETY: buffer is a writable UTF-16 buffer of its own length.
+        let len = unsafe { GetWindowTextW(edit, &mut buffer) };
+        let input = String::from_utf16_lossy(&buffer[..len.max(0) as usize]);
+        match validate(input.trim()) {
+            Ok(normalized) => {
+                state.result = Some(normalized);
+                TextOutcome::Applied
+            }
+            Err(message) => {
+                state.message = message;
+                TextOutcome::Rejected
+            }
+        }
+    });
+    match outcome {
+        Some(TextOutcome::Applied) | Some(TextOutcome::Gone) | None => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        Some(TextOutcome::Rejected) => {
+            // SAFETY: hwnd is the live dialog on its owning UI thread.
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+}
+
+/// Registers the text dialog class once per process.
+fn register_text_class(hinstance: HMODULE) {
+    unsafe {
+        let class = to_wide(TEXT_CLASS);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(text_dialog_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+    }
+}
+
+/// The text dialog window procedure: paints label and message, forwards the rest.
+unsafe extern "system" fn text_dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: WM_PAINT supplies hwnd; ps is writable and paired below.
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rect);
+                let _ = FillRect(hdc, &rect, GetSysColorBrush(COLOR_WINDOW));
+                let _ = SetTextColor(
+                    hdc,
+                    windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
+                );
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+            let title_font = Font::native("Segoe UI", 15 * dpi / 96, WEIGHT_BOLD);
+            let body_font = Font::native("Segoe UI", 13 * dpi / 96, WEIGHT_NORMAL);
+            let mut y = 16 * dpi / 96;
+            let (label, message) =
+                with_text_state(hwnd, |state| (state.label.clone(), state.message.clone()))
+                    .unwrap_or_default();
+            if let Some(font) = title_font.as_ref() {
+                // SAFETY: The paint DC and font remain live through drawing.
+                unsafe { draw_line(hdc, &rect, &mut y, &label, font, dpi) };
+            }
+            if let Some(font) = body_font.as_ref() {
+                // SAFETY: The same paint DC and font are still live.
+                unsafe { draw_line(hdc, &rect, &mut (y + 34 * dpi / 96), &message, font, dpi) };
+            }
+            // SAFETY: ps is the PAINTSTRUCT initialized by BeginPaint above.
+            let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            with_text_state(hwnd, |state| state.result = None);
+            // SAFETY: This procedure runs on the dialog's owning UI thread.
+            if let Err(err) = unsafe { DestroyWindow(hwnd) } {
+                crate::logger::warning("dialog", &format!("could not close text dialog: {err}"));
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: hwnd is the dialog being destroyed on its owning thread;
+            // clearing the userdata stops the procedure from dereferencing the
+            // boxed state after the caller drops it.
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            // SAFETY: WM_DPICHANGED supplies a RECT valid for this callback.
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Borrows the text dialog state only for a data-only operation.
+fn with_text_state<R>(hwnd: HWND, operation: impl FnOnce(&mut TextDialogState) -> R) -> Option<R> {
+    unsafe {
+        let pointer =
+            windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if pointer == 0 {
+            None
+        } else {
+            Some(operation(&mut *(pointer as *mut TextDialogState)))
         }
     }
 }

@@ -1,29 +1,67 @@
 //! Background TCP latency probes with an ICMP fallback.
 //!
-//! Each cycle times a TCP connection to `1.1.1.1:443`. If it fails, one ICMP
-//! echo through the Windows system `ping.exe` checks whether the host responds
-//! over ICMP. The fallback records reachability, not a latency value.
+//! Each cycle times a TCP connection to the configured probe target (by default
+//! `1.1.1.1:443`). If it fails, one ICMP echo through the Windows system
+//! `ping.exe` checks whether the host responds over ICMP. The fallback records
+//! reachability, not a latency value.
 //!
-//! The IP literal avoids DNS lookup time. Results describe these probes to one
-//! anycast destination; they do not establish whether all Internet access works
-//! or measure latency to the ISP alone. The worker waits for its configured
-//! interval after each result.
+//! An IP literal avoids DNS lookup time; a hostname is resolved on the worker
+//! thread before connecting. Results describe these probes to one destination;
+//! they do not establish whether all Internet access works or measure latency
+//! to the ISP alone. The worker waits for its configured interval after each
+//! result.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::clock::sleep_until;
+use crate::config::{DEFAULT_PROBE_HOST, DEFAULT_PROBE_PORT};
 use crate::logger;
 
-/// Anycast address used for the TCP probe.
-pub const PING_HOST: &str = "1.1.1.1";
-/// Port used for the TCP probe; 443 passes through most firewalls.
-pub const PING_PORT: u16 = 443;
-const PROBE_ADDRESS: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), PING_PORT));
+/// Validates a probe host and port, returning the trimmed host when usable.
+///
+/// Hosts may be IP literals or DNS names; they must not contain whitespace or
+/// control characters, and the port must be nonzero.
+///
+/// # Errors
+/// Returns a message describing why the target cannot be used.
+pub fn validate_probe_target(host: &str, port: u16) -> Result<(String, u16), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("probe host is empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        // Passed as the first argument to ping.exe, a leading '-' would be
+        // parsed as an option instead of a destination.
+        return Err("probe host must not start with '-'".to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err("probe host is too long".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("probe host contains whitespace or control characters".to_string());
+    }
+    if port == 0 {
+        return Err("probe port must be between 1 and 65535".to_string());
+    }
+    Ok((trimmed.to_string(), port))
+}
+
+/// Resolves a probe target to a socket address, preferring IP literals.
+/// Bracketed IPv6 literals (`[::1]`) are unwrapped before parsing.
+fn resolve_target(host: &str, port: u16) -> Option<SocketAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    (bare, port).to_socket_addrs().ok()?.next()
+}
 
 /// One latency measurement.
 ///
@@ -95,7 +133,7 @@ impl DisplayState {
     }
 
     /// Shared hover and details explanation; failure refers only to these probes.
-    pub fn explanation(self) -> String {
+    pub fn explanation(self, target: &str) -> String {
         match self {
             Self::Healthy(ms) => format!("TCP latency: {ms:.0} ms."),
             Self::Slow(ms) => {
@@ -104,7 +142,7 @@ impl DisplayState {
             Self::Check => {
                 "TCP probe failed; ICMP responded. TCP latency is unavailable.".to_string()
             }
-            Self::Failed => format!("TCP and ICMP probes to {PING_HOST} failed."),
+            Self::Failed => format!("TCP and ICMP probes to {target} failed."),
             Self::Waiting => "Waiting for a latency result".to_string(),
             Self::Stale => "Latency result is stale.".to_string(),
             Self::Testing => {
@@ -132,21 +170,46 @@ pub fn ping_label(result: LatencyResult, now: f64, testing: bool) -> String {
 pub struct LatencyProbe {
     interval: Duration,
     timeout: Duration,
+    target: Arc<Mutex<(String, u16)>>,
     latest: Arc<Mutex<LatencyResult>>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LatencyProbe {
-    /// Creates a probe.
+    /// Creates a probe against the default target.
     pub fn new(interval: Duration, timeout: Duration) -> Self {
+        Self::with_target(
+            interval,
+            timeout,
+            DEFAULT_PROBE_HOST.to_string(),
+            DEFAULT_PROBE_PORT,
+        )
+    }
+
+    /// Creates a probe against an explicit target.
+    pub fn with_target(interval: Duration, timeout: Duration, host: String, port: u16) -> Self {
         Self {
             interval,
             timeout,
+            target: Arc::new(Mutex::new((host, port))),
             latest: Arc::new(Mutex::new(LatencyResult::default())),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         }
+    }
+
+    /// Changes the probe target; the worker picks it up on its next cycle.
+    pub fn set_target(&self, host: &str, port: u16) {
+        if let Ok((host, port)) = validate_probe_target(host, port) {
+            *self.target.lock().unwrap_or_else(|err| err.into_inner()) = (host, port);
+        }
+    }
+
+    /// The current probe target as `host:port`.
+    pub fn target_label(&self) -> String {
+        let guard = self.target.lock().unwrap_or_else(|err| err.into_inner());
+        format!("{}:{}", guard.0, guard.1)
     }
 
     /// Starts the probe thread once.
@@ -157,11 +220,12 @@ impl LatencyProbe {
         }
         let interval = self.interval;
         let timeout = self.timeout;
+        let target = Arc::clone(&self.target);
         let latest = Arc::clone(&self.latest);
         let stop = Arc::clone(&self.stop);
         match std::thread::Builder::new()
             .name("latency-probe".to_string())
-            .spawn(move || probe_loop(interval, timeout, latest, stop))
+            .spawn(move || probe_loop(interval, timeout, target, latest, stop))
         {
             Ok(handle) => *worker = Some(handle),
             Err(err) => logger::error("net", &format!("could not start latency thread: {err}")),
@@ -187,11 +251,16 @@ impl LatencyProbe {
 fn probe_loop(
     interval: Duration,
     timeout: Duration,
+    target: Arc<Mutex<(String, u16)>>,
     latest: Arc<Mutex<LatencyResult>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let result = measure(timeout, &stop);
+        let (host, port) = {
+            let guard = target.lock().unwrap_or_else(|err| err.into_inner());
+            guard.clone()
+        };
+        let result = measure(&host, port, timeout, &stop);
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -203,28 +272,35 @@ fn probe_loop(
         };
         // File I/O must not hold the snapshot lock read by the UI thread.
         if result.ok && !was_ok {
-            logger::info("net", "connectivity restored");
+            logger::info(
+                "net",
+                &format!("connectivity restored (probe {host}:{port})"),
+            );
         } else if !result.ok && was_ok {
-            logger::warning("net", "connectivity lost");
+            logger::warning("net", &format!("connectivity lost (probe {host}:{port})"));
         }
         sleep_until(&stop, interval);
     }
 }
 
 /// Takes one measurement, falling back to ICMP when the TCP probe fails.
-fn measure(timeout: Duration, stop: &AtomicBool) -> LatencyResult {
+fn measure(host: &str, port: u16, timeout: Duration, stop: &AtomicBool) -> LatencyResult {
     let start = Instant::now();
-    if let Ok(stream) = TcpStream::connect_timeout(&PROBE_ADDRESS, timeout) {
-        drop(stream);
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        return LatencyResult {
-            ms: Some(ms),
-            ok: true,
-            ts: crate::now_epoch(),
-        };
+    if let Some(address) = resolve_target(host, port) {
+        if let Ok(stream) = TcpStream::connect_timeout(&address, timeout) {
+            drop(stream);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            return LatencyResult {
+                ms: Some(ms),
+                ok: true,
+                ts: crate::now_epoch(),
+            };
+        }
+    } else {
+        logger::warning("net", &format!("could not resolve probe host {host}"));
     }
 
-    if !stop.load(Ordering::Relaxed) && icmp_ping() {
+    if !stop.load(Ordering::Relaxed) && icmp_ping(host) {
         return LatencyResult {
             ms: None,
             ok: true,
@@ -239,7 +315,7 @@ fn measure(timeout: Duration, stop: &AtomicBool) -> LatencyResult {
 }
 
 /// Single ICMP echo via the OS ping tool. Fallback path only.
-fn icmp_ping() -> bool {
+fn icmp_ping(host: &str) -> bool {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -255,7 +331,7 @@ fn icmp_ping() -> bool {
     let ping = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..length]))
         .join("ping.exe");
     let result = std::process::Command::new(ping)
-        .args([PING_HOST, "-n", "1", "-w", "1000"])
+        .args([host, "-n", "1", "-w", "1000"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -272,6 +348,7 @@ fn icmp_ping() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn display_threshold_and_overrides_are_independent_of_old_probe_health() {
@@ -311,25 +388,64 @@ mod tests {
             );
         }
         assert_eq!(
-            DisplayState::Slow(120.0).explanation(),
+            DisplayState::Slow(120.0).explanation("1.1.1.1:443"),
             "High latency: 120 ms. Warning threshold: 80 ms."
         );
         assert_eq!(
-            DisplayState::Check.explanation(),
+            DisplayState::Check.explanation("1.1.1.1:443"),
             "TCP probe failed; ICMP responded. TCP latency is unavailable."
         );
         assert_eq!(
-            DisplayState::Failed.explanation(),
-            "TCP and ICMP probes to 1.1.1.1 failed."
+            DisplayState::Failed.explanation("router.local:8080"),
+            "TCP and ICMP probes to router.local:8080 failed."
         );
         assert_eq!(latency_label(999.49), "999 ms");
         assert_eq!(latency_label(999.5), ">1 s");
     }
 
     #[test]
-    fn tcp_and_icmp_probe_the_same_host() {
-        assert_eq!(PROBE_ADDRESS.ip().to_string(), PING_HOST);
-        assert_eq!(PROBE_ADDRESS.port(), PING_PORT);
+    fn probe_target_validation_and_resolution_share_one_host() {
+        assert_eq!(
+            validate_probe_target(" 1.1.1.1 ", 443).unwrap(),
+            ("1.1.1.1".to_string(), 443)
+        );
+        assert_eq!(
+            validate_probe_target("router.local", 8080).unwrap(),
+            ("router.local".to_string(), 8080)
+        );
+        assert!(validate_probe_target("", 443).is_err());
+        assert!(validate_probe_target("   ", 443).is_err());
+        assert!(validate_probe_target("bad host", 443).is_err());
+        assert!(validate_probe_target("a\nb", 443).is_err());
+        assert!(validate_probe_target("-t", 443).is_err());
+        assert!(validate_probe_target("1.1.1.1", 0).is_err());
+        assert!(validate_probe_target(&"x".repeat(254), 443).is_err());
+        let address = resolve_target("127.0.0.1", 8080).unwrap();
+        assert_eq!(
+            address,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080)
+        );
+        // Bracketed IPv6 literals resolve too.
+        let v6 = resolve_target("[::1]", 443).unwrap();
+        assert_eq!(
+            v6,
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 443)
+        );
+        assert!(validate_probe_target("[::1]", 443).is_ok());
+    }
+
+    #[test]
+    fn the_probe_target_can_change_while_running() {
+        let probe = LatencyProbe::new(Duration::from_millis(10), Duration::from_millis(10));
+        assert_eq!(probe.target_label(), "1.1.1.1:443");
+        probe.set_target("8.8.8.8", 53);
+        assert_eq!(probe.target_label(), "8.8.8.8:53");
+        // Invalid targets are refused and keep the previous one.
+        probe.set_target("", 53);
+        assert_eq!(probe.target_label(), "8.8.8.8:53");
+        probe.start();
+        probe.stop();
+        assert!(probe.worker.lock().unwrap().is_none());
     }
 
     #[test]

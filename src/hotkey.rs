@@ -39,6 +39,7 @@ fn extra_keys() -> &'static [(&'static str, u32)] {
 
 /// Virtual key code for a key name, or `None` when the key is unsupported.
 pub fn key_to_vk(key: &str) -> Option<u32> {
+    let key = key.to_lowercase();
     let mut chars = key.chars();
     if let (Some(only), true) = (chars.next(), chars.next().is_none()) {
         if only.is_ascii_alphanumeric() {
@@ -65,7 +66,11 @@ pub fn key_to_vk(key: &str) -> Option<u32> {
 /// an unsupported key, or lacks Ctrl or Alt.
 pub fn parse_hotkey(combo: &str) -> Result<(u32, u32), String> {
     let lowered = combo.trim().to_lowercase();
-    let parts: Vec<&str> = lowered.split('+').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = lowered
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
 
     let mods: Vec<&str> = parts
         .iter()
@@ -110,7 +115,11 @@ pub fn parse_hotkey(combo: &str) -> Result<(u32, u32), String> {
 /// Formats a combo for display, e.g. `ctrl+shift+n` becomes `Ctrl+Shift+N`.
 pub fn format_hotkey(combo: &str) -> String {
     let lowered = combo.trim().to_lowercase();
-    let parts: Vec<&str> = lowered.split('+').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = lowered
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
     let mut pretty: Vec<String> = Vec::new();
     for mod_name in MOD_ORDER {
         if parts.contains(&mod_name) {
@@ -216,6 +225,59 @@ mod tests {
         let combo = combo_from_capture(0x4E, true, true, false).unwrap();
         assert_eq!(combo, "ctrl+shift+n");
         assert_eq!(parse_hotkey(&combo).unwrap().1, 0x4E);
+    }
+
+    #[test]
+    fn parsing_is_case_insensitive_and_rejects_malformed_combos() {
+        assert_eq!(parse_hotkey("CTRL+ALT+F12").unwrap().1, 0x7B);
+        assert!(parse_hotkey("ctrl+ctrl+n").is_err(), "duplicate modifier");
+        assert!(parse_hotkey("ctrl+").is_err(), "missing key");
+        assert!(parse_hotkey("+").is_err());
+        assert!(parse_hotkey("").is_err());
+        assert!(parse_hotkey("ctrl+f13").is_err(), "F13 is out of range");
+        assert!(parse_hotkey("ctrl+f0").is_err());
+        assert!(
+            parse_hotkey("alt+12").is_err(),
+            "two-key lookalikes rejected"
+        );
+        assert_eq!(parse_hotkey(" ctrl + shift + n ").unwrap().1, 0x4E);
+        assert_eq!(key_to_vk("space"), Some(0x20));
+        assert_eq!(key_to_vk("F5"), Some(0x74));
+        assert_eq!(key_to_vk("f5"), Some(0x74));
+        assert_eq!(key_to_vk("z"), Some(0x5A));
+        assert_eq!(key_to_vk("9"), Some(0x39));
+        assert_eq!(key_to_vk("!"), None);
+    }
+
+    #[test]
+    fn every_named_key_round_trips_through_vk_codes() {
+        for (name, code) in extra_keys() {
+            assert_eq!(key_to_vk(name), Some(*code));
+            assert_eq!(vk_to_name(*code).as_deref(), Some(*name));
+        }
+        for vk in 0x30..=0x39 {
+            assert!(vk_to_name(vk).is_some());
+        }
+        for vk in 0x41..=0x5A {
+            assert!(vk_to_name(vk).is_some());
+        }
+        for index in 1..=12 {
+            let vk = 0x70 + index - 1;
+            assert_eq!(
+                vk_to_name(vk).as_deref(),
+                Some(format!("f{index}").as_str())
+            );
+        }
+        assert_eq!(vk_to_name(0x08), Some("backspace".to_string()));
+        assert_eq!(vk_to_name(0x00), None);
+    }
+
+    #[test]
+    fn display_formatting_orders_modifiers_and_capitalizes_keys() {
+        assert_eq!(format_hotkey("alt+shift+ctrl+f4"), "Ctrl+Shift+Alt+F4");
+        assert_eq!(format_hotkey("ctrl+pageup"), "Ctrl+Pageup");
+        assert_eq!(format_hotkey("ctrl++"), "Ctrl"); // '+' splits away; no key
+        assert_eq!(format_hotkey(""), "");
     }
 
     #[test]
