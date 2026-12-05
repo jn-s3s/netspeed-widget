@@ -3,13 +3,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PostQuitMessage, SetTimer, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER,
+    DefWindowProcW, GetSystemMetrics, PostQuitMessage, SetTimer, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
 };
 
 use super::embed::position_widget;
-use super::menus::{handle_command, handle_tray_click, show_context_menu, toggle_visibility};
+use super::menus::{
+    handle_command, handle_tray_click, hide_tooltip, show_context_menu, toggle_visibility,
+};
 use super::render::{flush_native_effects, render, set_hovering, toggle_details};
 use super::timers::tick;
 use super::workers::{
@@ -169,10 +171,14 @@ pub(crate) unsafe fn widget_message(
                 let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
                 if let Some(state) = guard.as_mut() {
                     let capture = unsafe { GetCapture() };
+                    state.click_point =
+                        ((lparam.0 as i16) as i32, ((lparam.0 >> 16) as i16) as i32);
                     state.click_pending =
                         !state.menu_open && (capture.is_invalid() || capture == hwnd);
                 }
             }
+            // Dismiss the hover tip on press so it never lingers over the click.
+            hide_tooltip();
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE => {
@@ -181,10 +187,23 @@ pub(crate) unsafe fn widget_message(
         }
         WM_MOUSEMOVE => {
             if wparam.0 & 0x0001 != 0 {
-                // Moving with the button held is not a click or a placement action.
+                // Moving with the button held is not a click or a placement
+                // action. Windows can also post a MOUSEMOVE with the button
+                // flag set while the cursor has not actually moved (e.g. when
+                // dismissing the hover tip on button-down changes the window
+                // under the cursor), so only a real displacement beyond half
+                // the double-click rect cancels the pending click.
+                let x = (lparam.0 as i16) as i32;
+                let y = ((lparam.0 >> 16) as i16) as i32;
                 let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
                 if let Some(state) = guard.as_mut() {
-                    state.click_pending = false;
+                    let tolerance_x = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(1) / 2;
+                    let tolerance_y = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) }.max(1) / 2;
+                    if (x - state.click_point.0).abs() > tolerance_x
+                        || (y - state.click_point.1).abs() > tolerance_y
+                    {
+                        state.click_pending = false;
+                    }
                 }
             } else {
                 set_hovering(true);
@@ -228,10 +247,13 @@ pub(crate) unsafe fn widget_message(
         }
         WM_LBUTTONDBLCLK => {
             // Active tests are explicit actions in the panel/menu, never clicks.
-            let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(state) = guard.as_mut() {
-                state.click_pending = false;
+            {
+                let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(state) = guard.as_mut() {
+                    state.click_pending = false;
+                }
             }
+            hide_tooltip();
             LRESULT(0)
         }
         WM_RBUTTONUP | WM_CONTEXTMENU => {

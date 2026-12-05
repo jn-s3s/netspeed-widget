@@ -158,6 +158,8 @@ pub(crate) struct AppState {
     pub(crate) menu_open: bool,
     pub(crate) menu_devices: Vec<Option<String>>,
     pub(crate) click_pending: bool,
+    /// Client point where the pending click was pressed.
+    pub(crate) click_point: (i32, i32),
     pub(crate) placement: Placement,
     pub(crate) widget_visible: bool,
     pub(crate) placement_available: bool,
@@ -431,6 +433,7 @@ pub fn run() -> Result<(), String> {
         menu_open: false,
         menu_devices: Vec::new(),
         click_pending: false,
+        click_point: (0, 0),
         placement,
         widget_visible,
         placement_available: false,

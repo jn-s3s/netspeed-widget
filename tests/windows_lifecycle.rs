@@ -620,6 +620,79 @@ fn widget_embeds_in_taskbar_with_automatic_placement() {
         assert!(Instant::now() < deadline, "Escape did not dismiss details");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Regression: dismissing the hover tip on button-down makes Windows post a
+    // WM_MOUSEMOVE with the button flag set at the same point; that stationary
+    // move must not cancel the pending click. A real displacement must.
+    std::thread::sleep(Duration::from_millis(400)); // let the deactivation guard expire
+    let click_at = |message: u32, wparam: usize, lparam: isize| {
+        let mut result = 0;
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(
+                    widget,
+                    message,
+                    WPARAM(wparam),
+                    LPARAM(lparam),
+                    SMTO_ABORTIFHUNG,
+                    2000,
+                    Some(&mut result),
+                )
+            }
+            .0,
+            0,
+            "widget did not answer message {message:#x}"
+        );
+    };
+    let point: isize = 12 | (10 << 16); // client point (12, 10)
+    click_at(WM_LBUTTONDOWN, 1, point);
+    click_at(WM_MOUSEMOVE, 1, point); // button held, cursor did not move
+    click_at(WM_LBUTTONUP, 0, point);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let visible = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) }
+            .map(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+            .unwrap_or(false);
+        if visible {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stationary MOUSEMOVE with button held cancelled the click"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Dismiss the panel again before the drag control.
+    if let Ok(details) = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) } {
+        let body = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(details, DETAILS_BODY_ID)
+        }
+        .unwrap();
+        unsafe {
+            PostMessageW(
+                body,
+                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                WPARAM(0x1B),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { IsWindowVisible(details) }.as_bool() {
+            assert!(Instant::now() < deadline, "Escape did not dismiss details");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(400)); // let the deactivation guard expire
+
+    // Control: moving with the button held beyond the double-click rect cancels.
+    click_at(WM_LBUTTONDOWN, 1, point);
+    click_at(WM_MOUSEMOVE, 1, point + 100 + (100 << 16)); // dragged far away
+    click_at(WM_LBUTTONUP, 0, point);
+    std::thread::sleep(Duration::from_millis(300));
+    let opened = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) }
+        .map(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+        .unwrap_or(false);
+    assert!(!opened, "a real drag must not toggle details");
     // Display preferences persist without disturbing taskbar parenting.
     for (command_id, key, value) in [
         (CMD_LAYOUT_COMPACT, "layout", "compact"),

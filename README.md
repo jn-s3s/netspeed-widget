@@ -28,9 +28,11 @@ cargo run --locked
 
 - Choose automatic placement under **Taskbar** in the context menu. The widget cannot be dragged.
 - Hover for live traffic, probe details, session totals, the last speedtest, and system resource and drive storage summaries when resource meters are enabled.
-- Click to open or close Network details. The panel has a larger graph,
-  Run speedtest, Settings, Export CSV and Close buttons; Tab navigates controls
-  and Escape dismisses it. Clicking elsewhere dismisses the panel too.
+- Click (or double-click) to open or close Network details. The panel has a
+  larger graph, Run speedtest, Settings, Export CSV and Close buttons; Tab
+  navigates controls and Escape dismisses it. Clicking elsewhere dismisses the
+  panel too. The hover tip is click-through and dismisses on click, so it never
+  blocks these clicks.
 - Start a manual speedtest with Run speedtest in the Network details panel.
 - Right-click the widget or tray icon to open **Network details**, **Show widget** or **Quit**.
   **Appearance** contains layout, units, theme, background, graph, graph window, visual effects and resource meters (with individual toggles for CPU, memory, disk activity and storage space).

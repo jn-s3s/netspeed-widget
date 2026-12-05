@@ -29,6 +29,7 @@ use crate::win::gdi::to_wide;
 use crate::win::menu::{self, MenuEntry};
 use crate::win::startup;
 use crate::win::taskbar;
+use crate::win::tooltip::Tooltip;
 
 /// Registers the global hotkey.
 pub(crate) fn apply_hotkey(state: &mut AppState) {
@@ -645,18 +646,17 @@ pub(crate) fn show_popup_menu(owner: HWND, entries: &[MenuEntry], cursor: POINT)
     }
 }
 
-/// Native tooltip messages can reenter the widget, so send them without STATE locked.
-pub(crate) fn set_tooltip_active(active: bool) {
+/// Runs `action` on the widget's tooltip with the state lock released, because
+/// native tooltip messages can reenter the widget window procedure. The tooltip
+/// is put back unless the widget was recreated in the meantime. Returns `None`
+/// when there is no tooltip to act on.
+pub(crate) fn with_widget_tooltip<R>(action: impl FnOnce(&Tooltip) -> R) -> Option<R> {
     let (mut tooltip, widget) = {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
-        let Some(state) = guard.as_mut() else {
-            return;
-        };
+        let state = guard.as_mut()?;
         (state.tooltip.take(), state.widget)
     };
-    if let Some(tooltip) = tooltip.as_ref() {
-        tooltip.set_active(active);
-    }
+    let result = tooltip.as_ref().map(action);
     {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         if let Some(state) = guard.as_mut() {
@@ -665,6 +665,18 @@ pub(crate) fn set_tooltip_active(active: bool) {
             }
         }
     }
+    result
+}
+
+/// Disables or re-enables hover tracking, e.g. while a menu is open.
+pub(crate) fn set_tooltip_active(active: bool) {
+    let _ = with_widget_tooltip(|tooltip| tooltip.set_active(active));
+}
+
+/// Dismisses a visible hover tip, e.g. when a press on the widget is about to
+/// open the details panel.
+pub(crate) fn hide_tooltip() {
+    let _ = with_widget_tooltip(|tooltip| tooltip.hide());
 }
 
 /// The controller window, used as a menu owner when the widget is gone.

@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::embed::displayed_state;
+use super::menus::hide_tooltip;
 use super::{state_slot, AppState, TIMER_FAILURE_PULSE};
 use crate::canvas::Canvas;
 use crate::clock::now_epoch;
@@ -481,7 +482,7 @@ pub(crate) fn details_snapshot(state: &AppState) -> details::Snapshot {
 }
 
 pub(crate) fn toggle_details() {
-    let (owner, anchor, dpi, snapshot, tooltip, widget) = {
+    let (owner, anchor, dpi, snapshot) = {
         let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         let Some(state) = guard.as_mut() else {
             return;
@@ -509,24 +510,9 @@ pub(crate) fn toggle_details() {
                 .unwrap_or(state.dpi)
                 .max(96),
             details_snapshot(state),
-            state.tooltip.take(),
-            state.widget,
         )
     };
-    if let Some(tooltip) = tooltip.as_ref() {
-        tooltip.hide();
-    }
-    {
-        let mut tooltip = tooltip;
-        let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(state) = guard.as_mut() {
-            if state.widget == widget {
-                state.tooltip = tooltip.take();
-            }
-        }
-        drop(guard);
-        drop(tooltip);
-    }
+    hide_tooltip();
     details::toggle(
         owner,
         anchor,

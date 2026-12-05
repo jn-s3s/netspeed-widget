@@ -23,6 +23,10 @@ Pushing a `v*` tag runs the release workflow, which builds the app and drafts a 
 - Split `src/app.rs` into `src/app/` (`embed`, `window`, `timers`, `render`, `menus`, `workers`) and `src/win/placement.rs` into `src/win/placement/` (`events`, `scan`, `geometry`)
 - Network details panel is wider and has an Export CSV button; graph label follows the selected window
 
+### Fixed
+
+- Hover tooltip no longer breaks click/double-click on the widget: the tip is click-through (`WS_EX_TRANSPARENT`) and dismisses on mouse-down, and a `WM_MOUSEMOVE` with the button held but no actual movement (posted when the tip is dismissed under the cursor) no longer cancels the pending click — only a real drag does
+
 ## [2.2.1] - 2026-11-10
 
 ### Changed
