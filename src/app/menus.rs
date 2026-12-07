@@ -91,40 +91,49 @@ pub(crate) fn change_probe_target() {
     };
     let accepted = dialog::prompt_text(
         owner,
-        "Latency probe target",
-        "Probe target as host:port (e.g. 1.1.1.1:443)",
-        &current,
-        "Enter applies, Esc cancels.",
+        dialog::TextPrompt {
+            title: "Latency probe target",
+            label: "Probe this server (host and port)",
+            placeholder: "1.1.1.1:443",
+            hint: "Enter host:port, or [IPv6]:port for an IPv6 address. Leave the box empty to use the default.",
+            unit: "",
+            value: &current,
+        },
         |input| {
-            let (host, port) = input
-                .rsplit_once(':')
-                .ok_or_else(|| "expected host:port, e.g. 1.1.1.1:443".to_string())?;
-            let port: u16 = port
-                .parse()
-                .map_err(|_| "the port must be a number from 1 to 65535".to_string())?;
-            let (host, port) = crate::latency::validate_probe_target(host, port)?;
+            if input.is_empty() {
+                return Ok(String::new());
+            }
+            let (host, port) = crate::latency::parse_probe_target(input)?;
             Ok(format!("{host}:{port}"))
         },
     );
     let Some(combo) = accepted else {
         return;
     };
-    let (host, port) = combo
-        .split_once(':')
-        .map(|(h, p)| (h.to_string(), p.parse::<u16>().unwrap_or(443)))
-        .unwrap_or_else(|| {
-            (
-                config::DEFAULT_PROBE_HOST.to_string(),
-                config::DEFAULT_PROBE_PORT,
-            )
-        });
+    let (host, port) = if combo.is_empty() {
+        (
+            config::DEFAULT_PROBE_HOST.to_string(),
+            config::DEFAULT_PROBE_PORT,
+        )
+    } else {
+        match crate::latency::parse_probe_target(&combo) {
+            Ok(target) => target,
+            Err(err) => {
+                logger::warning(
+                    "net",
+                    &format!("could not read back probe target '{combo}': {err}"),
+                );
+                return;
+            }
+        }
+    };
     config::set_probe_target(&host, port);
     let mut guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
     if let Some(state) = guard.as_mut() {
         state.probe.set_target(&host, port);
     }
     drop(guard);
-    logger::info("net", &format!("latency probe target set to {combo}"));
+    logger::info("net", &format!("latency probe target set to {host}:{port}"));
 }
 
 /// Opens the speedtest-endpoint dialog and applies a valid HTTPS base URL.
@@ -138,10 +147,14 @@ pub(crate) fn change_speedtest_endpoint() {
     };
     let accepted = dialog::prompt_text(
         owner,
-        "Speedtest server",
-        "Speedtest base URL (https, expects /__down and /__up)",
-        &current,
-        "Enter applies, Esc cancels. Leave empty to reset to the default.",
+        dialog::TextPrompt {
+            title: "Speedtest server",
+            label: "Speedtest server address",
+            placeholder: "https://speed.cloudflare.com",
+            hint: "An HTTPS address that serves /__down and /__up. Leave the box empty to use the default.",
+            unit: "",
+            value: &current,
+        },
         |input| {
             if input.is_empty() {
                 return Ok(config::DEFAULT_SPEEDTEST_ENDPOINT.to_string());
@@ -181,10 +194,14 @@ pub(crate) fn change_speed_threshold() {
     };
     let accepted = dialog::prompt_text(
         owner,
-        "Download speed alert",
-        "Notify when download is below (Mbps)",
-        &current,
-        "Enter applies, Esc cancels. Leave empty to turn the alert off.",
+        dialog::TextPrompt {
+            title: "Download speed alert",
+            label: "Notify me when the download speed drops below",
+            placeholder: "e.g. 10",
+            hint: "Leave the box empty to turn the alert off.",
+            unit: "Mbps",
+            value: &current,
+        },
         |input| {
             if input.is_empty() {
                 return Ok(String::new());
@@ -200,7 +217,7 @@ pub(crate) fn change_speed_threshold() {
                     Ok(input.to_string())
                 }
                 _ => Err(format!(
-                    "enter a positive number of Mbps up to {:.0}, or leave empty to disable",
+                    "Enter a positive number of Mbps up to {:.0}, or leave the box empty to turn the alert off.",
                     config::MAX_NOTIFY_SPEED_MBPS
                 )),
             }
@@ -968,14 +985,14 @@ pub(crate) fn set_theme(name: &str) {
 
 /// Opens the hotkey capture dialog and applies the result.
 pub(crate) fn change_hotkey() {
-    let (owner, current) = {
+    let (owner, current, active) = {
         let guard = state_slot().lock().unwrap_or_else(|err| err.into_inner());
         match guard.as_ref() {
-            Some(state) => (state.widget, state.hotkey_combo.clone()),
+            Some(state) => (state.widget, state.hotkey_combo.clone(), state.hotkey_ok),
             None => return,
         }
     };
-    dialog::capture(owner, &current, try_change_hotkey);
+    dialog::capture(owner, &current, active, try_change_hotkey);
 }
 
 pub(crate) fn try_change_hotkey(combo: &str) -> Result<(), String> {

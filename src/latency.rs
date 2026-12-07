@@ -11,7 +11,7 @@
 //! to the ISP alone. The worker waits for its configured interval after each
 //! result.
 
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -23,40 +23,107 @@ use crate::logger;
 
 /// Validates a probe host and port, returning the trimmed host when usable.
 ///
-/// Hosts may be IP literals or DNS names; they must not contain whitespace or
-/// control characters, and the port must be nonzero.
+/// Hosts may be DNS names, IPv4 literals or IPv6 literals. IPv6 literals are
+/// returned in brackets, whether they were supplied bare or already bracketed.
+/// Hosts must not start with `-` or `/` (a `ping.exe` switch) or contain
+/// whitespace or control characters, and the port must be nonzero.
 ///
 /// # Errors
 /// Returns a message describing why the target cannot be used.
 pub fn validate_probe_target(host: &str, port: u16) -> Result<(String, u16), String> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
-        return Err("probe host is empty".to_string());
+        return Err("Enter a host name or IP address.".to_string());
     }
-    if trimmed.starts_with('-') {
-        // Passed as the first argument to ping.exe, a leading '-' would be
-        // parsed as an option instead of a destination.
-        return Err("probe host must not start with '-'".to_string());
+    if trimmed.starts_with('-') || trimmed.starts_with('/') {
+        // Passed as the first argument to ping.exe, a leading switch character
+        // would be parsed as an option instead of a destination.
+        return Err("The host cannot start with '-' or '/'.".to_string());
     }
     if trimmed.len() > 253 {
-        return Err("probe host is too long".to_string());
+        return Err("The host name is too long.".to_string());
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("probe host contains whitespace or control characters".to_string());
+        return Err("The host cannot contain spaces or control characters.".to_string());
     }
+    let canonical;
+    let host = if trimmed.contains('[') || trimmed.contains(']') {
+        let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            return Err("Put IPv6 addresses in brackets, like [::1].".to_string());
+        };
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return Err("The IPv6 address is not valid.".to_string());
+        }
+        canonical = format!("[{inner}]");
+        canonical.as_str()
+    } else if trimmed.contains(':') {
+        if trimmed.parse::<Ipv6Addr>().is_err() {
+            return Err(
+                "Use host:port, or put an IPv6 address in brackets like [::1].".to_string(),
+            );
+        }
+        canonical = format!("[{trimmed}]");
+        canonical.as_str()
+    } else {
+        trimmed
+    };
     if port == 0 {
-        return Err("probe port must be between 1 and 65535".to_string());
+        return Err("The port must be between 1 and 65535.".to_string());
     }
-    Ok((trimmed.to_string(), port))
+    Ok((host.to_string(), port))
+}
+
+/// Parses a probe target such as `1.1.1.1:443` or `[::1]:443`.
+///
+/// # Errors
+/// Returns a message when the target is empty, lacks a port, uses an
+/// unbracketed IPv6 literal, or the host/port is invalid.
+pub fn parse_probe_target(input: &str) -> Result<(String, u16), String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a host and port, like 1.1.1.1:443.".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, rest)) = rest.split_once(']') else {
+            return Err("Close the IPv6 address with ']', like [::1]:443.".to_string());
+        };
+        let Some(port) = rest.strip_prefix(':') else {
+            return Err("Add the port after the bracketed address, like [::1]:443.".to_string());
+        };
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| "The port must be a number from 1 to 65535.".to_string())?;
+        let bracketed = format!("[{host}]");
+        return validate_probe_target(&bracketed, port);
+    }
+    let Some((host, port)) = trimmed.rsplit_once(':') else {
+        return Err("Enter the target as host:port, like 1.1.1.1:443.".to_string());
+    };
+    if host.contains(':') {
+        return Err(
+            "Use host:port, or put an IPv6 address in brackets like [::1]:443.".to_string(),
+        );
+    }
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| "The port must be a number from 1 to 65535.".to_string())?;
+    validate_probe_target(host, port)
+}
+
+/// The host without optional IPv6 brackets.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// Resolves a probe target to a socket address, preferring IP literals.
 /// Bracketed IPv6 literals (`[::1]`) are unwrapped before parsing.
 fn resolve_target(host: &str, port: u16) -> Option<SocketAddr> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
+    let bare = unbracketed(host);
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, port));
     }
@@ -330,6 +397,7 @@ fn icmp_ping(host: &str) -> bool {
     }
     let ping = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..length]))
         .join("ping.exe");
+    let host = unbracketed(host);
     let result = std::process::Command::new(ping)
         .args([host, "-n", "1", "-w", "1000"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -418,8 +486,21 @@ mod tests {
         assert!(validate_probe_target("bad host", 443).is_err());
         assert!(validate_probe_target("a\nb", 443).is_err());
         assert!(validate_probe_target("-t", 443).is_err());
+        assert!(validate_probe_target("/t", 443).is_err());
         assert!(validate_probe_target("1.1.1.1", 0).is_err());
         assert!(validate_probe_target(&"x".repeat(254), 443).is_err());
+        assert_eq!(
+            validate_probe_target("::1", 443).unwrap(),
+            ("[::1]".to_string(), 443)
+        );
+        assert_eq!(
+            validate_probe_target("2606:4700:4700::1111", 443).unwrap(),
+            ("[2606:4700:4700::1111]".to_string(), 443)
+        );
+        assert!(validate_probe_target("example.com:443", 443).is_err());
+        assert!(validate_probe_target("[nope]", 443).is_err());
+        assert!(validate_probe_target("[::1", 443).is_err());
+        assert!(validate_probe_target("foo]bar", 443).is_err());
         let address = resolve_target("127.0.0.1", 8080).unwrap();
         assert_eq!(
             address,
@@ -432,6 +513,34 @@ mod tests {
             SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 443)
         );
         assert!(validate_probe_target("[::1]", 443).is_ok());
+    }
+
+    #[test]
+    fn probe_targets_parse_one_host_and_one_port() {
+        assert_eq!(
+            parse_probe_target(" 1.1.1.1:443 ").unwrap(),
+            ("1.1.1.1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_probe_target("router.local:8080").unwrap(),
+            ("router.local".to_string(), 8080)
+        );
+        assert_eq!(
+            parse_probe_target("[::1]:443").unwrap(),
+            ("[::1]".to_string(), 443)
+        );
+        assert!(parse_probe_target("").is_err());
+        assert!(parse_probe_target("1.1.1.1").is_err());
+        assert!(parse_probe_target("::1").is_err());
+        assert!(parse_probe_target("2606:4700:4700::1111").is_err());
+        assert!(parse_probe_target("example.com:443:443").is_err());
+        assert!(parse_probe_target("[::1]").is_err());
+        assert!(parse_probe_target("[::1]:0").is_err());
+        assert!(parse_probe_target("[::1]:65536").is_err());
+        assert!(parse_probe_target("[nope]:443").is_err());
+        assert_eq!(unbracketed("[::1]"), "::1");
+        assert_eq!(unbracketed("::1"), "::1");
+        assert_eq!(unbracketed("1.1.1.1"), "1.1.1.1");
     }
 
     #[test]

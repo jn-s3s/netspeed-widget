@@ -203,7 +203,9 @@ more than once. Each new sample is folded into the persistent daily history in
 
 Latency uses a TCP connection to the configured probe target (`1.1.1.1:443` by
 default; change it under **Preferences → Latency probe target…**), followed by
-a two-second wait between probes. If TCP fails, the app tries one ICMP ping
+a two-second wait between probes. Targets use `host:port`. Put IPv6 addresses
+in brackets, such as `[::1]:443`; leave the prompt empty to restore the default.
+If TCP fails, the app tries one ICMP ping
 using Windows' system `ping.exe` against the same host. Every layout shows
 numeric TCP latency below 80 ms, `SLOW` at 80 ms or above, `CHECK` when TCP
 fails but ICMP responds, or `FAIL` when both probes fail. A failed probe does

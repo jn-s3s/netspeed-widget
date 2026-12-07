@@ -616,11 +616,11 @@ pub fn probe_target() -> (String, u16) {
 
 /// Persists a latency probe host after validation; invalid input is ignored.
 pub fn set_probe_target(host: &str, port: u16) {
-    if crate::latency::validate_probe_target(host, port).is_err() {
+    let Ok((host, port)) = crate::latency::validate_probe_target(host, port) else {
         return;
-    }
+    };
     mutate(|config| {
-        config.probe_host = Some(host.trim().to_string());
+        config.probe_host = Some(host);
         config.probe_port = Some(port);
     });
 }

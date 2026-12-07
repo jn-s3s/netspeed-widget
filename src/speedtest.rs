@@ -42,24 +42,24 @@ pub const SOURCE_PASSIVE: &str = "passive-estimate";
 pub fn normalize_endpoint(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("https://") else {
-        return Err("the speedtest endpoint must start with https://".to_string());
+        return Err("The address must start with https://.".to_string());
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if host.is_empty() {
-        return Err("the speedtest endpoint has no host".to_string());
+        return Err("The address needs a host name.".to_string());
     }
     if host.len() > 253
         || host
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '@')
     {
-        return Err("the speedtest endpoint host is invalid".to_string());
+        return Err("The host name is not valid.".to_string());
     }
     // An explicit :port must be a usable TCP port; bracketed IPv6 literals
     // ([::1]:8443) are checked after the closing bracket. A ']' without a
     // matching '[' is not a valid host.
     if host.contains(']') && !host.starts_with('[') {
-        return Err("the speedtest endpoint host is invalid".to_string());
+        return Err("The host name is not valid.".to_string());
     }
     let port = if let Some(bracket_end) = host.find(']') {
         host[bracket_end + 1..].strip_prefix(':')
@@ -69,7 +69,7 @@ pub fn normalize_endpoint(raw: &str) -> Result<String, String> {
     if let Some(port) = port {
         match port.parse::<u16>() {
             Ok(value) if value > 0 => {}
-            _ => return Err("the speedtest endpoint port must be 1 to 65535".to_string()),
+            _ => return Err("The port must be between 1 and 65535.".to_string()),
         }
     }
     Ok(trimmed.trim_end_matches('/').to_string())

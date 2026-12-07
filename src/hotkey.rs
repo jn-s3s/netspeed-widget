@@ -228,6 +228,13 @@ mod tests {
     }
 
     #[test]
+    fn enter_is_capturable_with_a_modifier() {
+        let combo = combo_from_capture(0x0D, true, false, false).unwrap();
+        assert_eq!(combo, "ctrl+enter");
+        assert_eq!(parse_hotkey(&combo).unwrap().1, 0x0D);
+    }
+
+    #[test]
     fn parsing_is_case_insensitive_and_rejects_malformed_combos() {
         assert_eq!(parse_hotkey("CTRL+ALT+F12").unwrap().1, 0x7B);
         assert!(parse_hotkey("ctrl+ctrl+n").is_err(), "duplicate modifier");
