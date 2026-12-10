@@ -1,6 +1,6 @@
 [package]
 name = "netspeed-widget"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -21,6 +21,7 @@ InternalName = "NetSpeedWidget"
 LegalCopyright = "Copyright (C) 2026 jn-s3s"
 
 [dependencies]
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-core = "0.58"
@@ -45,6 +46,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",

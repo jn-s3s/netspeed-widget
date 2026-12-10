@@ -21,9 +21,25 @@ use crate::theme::{theme_names, DEFAULT_THEME};
 pub const CONFIG_FILE: &str = "config.json";
 /// Hotkey used when nothing is stored.
 pub const DEFAULT_HOTKEY: &str = "ctrl+shift+alt+n";
+/// Latency probe host used when nothing is stored.
+pub const DEFAULT_PROBE_HOST: &str = "1.1.1.1";
+/// Latency probe port used when nothing is stored.
+pub const DEFAULT_PROBE_PORT: u16 = 443;
+/// Traffic graph windows offered in the menu, in seconds.
+pub const GRAPH_WINDOWS_SEC: [u32; 4] = [30, 60, 120, 300];
+/// Graph window used when nothing is stored.
+pub const DEFAULT_GRAPH_WINDOW_SEC: u32 = 60;
+/// Speedtest base URL used when nothing is stored.
+pub const DEFAULT_SPEEDTEST_ENDPOINT: &str = "https://speed.cloudflare.com";
+/// How many days of traffic history are kept.
+pub const HISTORY_DAYS_KEPT: usize = 90;
+/// How many speedtest results are kept in the history log.
+pub const HISTORY_SPEEDTESTS_KEPT: usize = 50;
+/// Largest accepted download-speed alert threshold, in Mbps (100 Gbps).
+pub const MAX_NOTIFY_SPEED_MBPS: f64 = 100_000.0;
 
 /// Where the widget sits inside the taskbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum Placement {
@@ -36,7 +52,7 @@ pub enum Placement {
 }
 
 /// Preferred taskbar density. Auto-fit may temporarily use Compact.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayLayout {
     Compact,
@@ -46,7 +62,7 @@ pub enum DisplayLayout {
 }
 
 /// Throughput units; byte units are decimal, not binary.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeedUnits {
     #[default]
@@ -155,6 +171,42 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub show_disk_storage: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub probe_host: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub probe_port: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub graph_window_sec: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub speedtest_endpoint: Option<String>,
+    #[serde(default = "enabled", deserialize_with = "tolerant_enabled")]
+    pub notifications: bool,
+    #[serde(default = "enabled", deserialize_with = "tolerant_enabled")]
+    pub notify_probe_failure: bool,
+    #[serde(
+        default,
+        deserialize_with = "tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notify_speed_below_mbps: Option<f64>,
+    #[serde(default = "enabled", deserialize_with = "tolerant_enabled")]
+    pub self_update: bool,
 }
 
 fn tolerant<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
@@ -208,6 +260,14 @@ impl Default for Config {
             show_memory: None,
             show_disk_activity: None,
             show_disk_storage: None,
+            probe_host: None,
+            probe_port: None,
+            graph_window_sec: None,
+            speedtest_endpoint: None,
+            notifications: true,
+            notify_probe_failure: true,
+            notify_speed_below_mbps: None,
+            self_update: true,
         }
     }
 }
@@ -320,7 +380,10 @@ fn load(path: &std::path::Path) -> Result<Config, String> {
 }
 
 /// Writes the settings in one step, leaving the old file intact on failure.
+/// The staging file is fsync'd before the rename so a power loss cannot leave
+/// a renamed-but-empty file behind.
 fn save(config: &Config, path: &std::path::Path) {
+    use std::io::Write;
     let staging = path.with_extension("json.tmp");
     let text = match serde_json::to_string_pretty(config) {
         Ok(text) => text,
@@ -329,7 +392,12 @@ fn save(config: &Config, path: &std::path::Path) {
             return;
         }
     };
-    if let Err(err) = fs::write(&staging, text) {
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&staging)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_result {
         logger::error(
             "config",
             &format!("failed to save config via {}: {err}", staging.display()),
@@ -533,6 +601,115 @@ pub fn set_show_disk_storage(value: bool) {
     mutate(|config| config.show_disk_storage = Some(value));
 }
 
+/// The saved latency probe target, validated, or the default pair.
+pub fn probe_target() -> (String, u16) {
+    let (host, port) = {
+        let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+        (
+            guard.probe_host.clone().unwrap_or_default(),
+            guard.probe_port.unwrap_or(DEFAULT_PROBE_PORT),
+        )
+    };
+    crate::latency::validate_probe_target(&host, port)
+        .unwrap_or_else(|_| (DEFAULT_PROBE_HOST.to_string(), DEFAULT_PROBE_PORT))
+}
+
+/// Persists a latency probe host after validation; invalid input is ignored.
+pub fn set_probe_target(host: &str, port: u16) {
+    let Ok((host, port)) = crate::latency::validate_probe_target(host, port) else {
+        return;
+    };
+    mutate(|config| {
+        config.probe_host = Some(host);
+        config.probe_port = Some(port);
+    });
+}
+
+/// The saved graph window in seconds, or the default when unknown.
+pub fn graph_window_sec() -> u32 {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    guard
+        .graph_window_sec
+        .filter(|value| GRAPH_WINDOWS_SEC.contains(value))
+        .unwrap_or(DEFAULT_GRAPH_WINDOW_SEC)
+}
+
+/// Persists the graph window; values outside [`GRAPH_WINDOWS_SEC`] are ignored.
+pub fn set_graph_window_sec(value: u32) {
+    if !GRAPH_WINDOWS_SEC.contains(&value) {
+        return;
+    }
+    mutate(|config| config.graph_window_sec = Some(value));
+}
+
+/// The saved speedtest endpoint, validated, or the default.
+pub fn speedtest_endpoint() -> String {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    let raw = guard.speedtest_endpoint.clone().unwrap_or_default();
+    drop(guard);
+    crate::speedtest::normalize_endpoint(&raw)
+        .unwrap_or_else(|_| DEFAULT_SPEEDTEST_ENDPOINT.to_string())
+}
+
+/// Persists a speedtest endpoint after validation; invalid input is ignored.
+pub fn set_speedtest_endpoint(endpoint: &str) {
+    if let Ok(normalized) = crate::speedtest::normalize_endpoint(endpoint) {
+        mutate(|config| config.speedtest_endpoint = Some(normalized));
+    }
+}
+
+/// Returns whether alert notifications are enabled at all.
+pub fn notifications_enabled() -> bool {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    guard.notifications
+}
+
+/// Persists the master notification switch.
+pub fn set_notifications_enabled(value: bool) {
+    mutate(|config| config.notifications = value);
+}
+
+/// Returns whether failed-probe notifications are enabled.
+pub fn notify_probe_failure() -> bool {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    guard.notify_probe_failure
+}
+
+/// Persists the failed-probe notification toggle.
+pub fn set_notify_probe_failure(value: bool) {
+    mutate(|config| config.notify_probe_failure = value);
+}
+
+/// Whether a threshold is a usable Mbps value: finite, positive and capped so
+/// an absurd value cannot alert at every speed.
+fn valid_speed_threshold(value: f64) -> bool {
+    value.is_finite() && value > 0.0 && value <= MAX_NOTIFY_SPEED_MBPS
+}
+
+/// The download speed below which a notification fires, if configured.
+pub fn notify_speed_below_mbps() -> Option<f64> {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    guard
+        .notify_speed_below_mbps
+        .filter(|value| valid_speed_threshold(*value))
+}
+
+/// Persists the download-speed notification threshold; `None` disables it.
+pub fn set_notify_speed_below_mbps(value: Option<f64>) {
+    mutate(|config| config.notify_speed_below_mbps = value.filter(|v| valid_speed_threshold(*v)));
+}
+
+/// Returns whether in-app self-updates are offered.
+pub fn self_update_enabled() -> bool {
+    let guard = cache().lock().unwrap_or_else(|err| err.into_inner());
+    guard.self_update
+}
+
+/// Persists the self-update preference.
+pub fn set_self_update_enabled(value: bool) {
+    mutate(|config| config.self_update = value);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +824,60 @@ mod tests {
         assert_eq!(restored_res.show_memory, Some(true));
         assert_eq!(restored_res.show_disk_activity, Some(false));
         assert_eq!(restored_res.show_disk_storage, Some(true));
+    }
+
+    #[test]
+    fn new_options_round_trip_and_invalid_values_fall_back_to_defaults() {
+        let config: Config = serde_json::from_str(
+            r#"{"probe_host":"8.8.8.8","probe_port":53,"graph_window_sec":120,"speedtest_endpoint":"https://example.com/speed","notifications":false,"notify_probe_failure":false,"notify_speed_below_mbps":10.5,"self_update":false}"#,
+        )
+        .unwrap();
+        assert_eq!(config.probe_host.as_deref(), Some("8.8.8.8"));
+        assert_eq!(config.probe_port, Some(53));
+        assert_eq!(config.graph_window_sec, Some(120));
+        assert_eq!(
+            config.speedtest_endpoint.as_deref(),
+            Some("https://example.com/speed")
+        );
+        assert!(!config.notifications);
+        assert!(!config.notify_probe_failure);
+        assert_eq!(config.notify_speed_below_mbps, Some(10.5));
+        assert!(!config.self_update);
+        let restored: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.probe_port, Some(53));
+        assert_eq!(restored.graph_window_sec, Some(120));
+        assert_eq!(restored.notify_speed_below_mbps, Some(10.5));
+
+        // Mistyped or out-of-range values never survive a save round trip.
+        let messy: Config = serde_json::from_str(
+            r#"{"probe_port":"https","graph_window_sec":45,"notify_speed_below_mbps":"fast","notifications":"no","notify_speed_below_mbps2":0}"#,
+        )
+        .unwrap();
+        assert_eq!(messy.probe_port, None);
+        // 45 is a valid u32, so it is kept raw; the getter rejects it.
+        assert_eq!(messy.graph_window_sec, Some(45));
+        assert_eq!(messy.notify_speed_below_mbps, None);
+        assert!(messy.notifications);
+
+        // An absurd threshold (1e9 Mbps would alert at any speed) is stored
+        // raw but always rejected by the validating getter/setter filter.
+        let huge: Config = serde_json::from_str(r#"{"notify_speed_below_mbps":1e9}"#).unwrap();
+        assert_eq!(huge.notify_speed_below_mbps, Some(1e9));
+        assert!(!valid_speed_threshold(1e9));
+        assert!(valid_speed_threshold(10.5));
+        assert!(!valid_speed_threshold(0.0));
+        assert!(!valid_speed_threshold(-1.0));
+        assert!(!valid_speed_threshold(f64::NAN));
+        assert!(!valid_speed_threshold(f64::INFINITY));
+
+        // An old config receives defaults for every new option.
+        let old: Config = serde_json::from_str(r#"{"theme":"Ocean"}"#).unwrap();
+        assert_eq!(old.probe_host, None);
+        assert!(old.notifications);
+        assert!(old.notify_probe_failure);
+        assert!(old.self_update);
+        assert_eq!(old.notify_speed_below_mbps, None);
     }
 
     #[test]

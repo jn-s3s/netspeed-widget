@@ -10,7 +10,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::paths::config_path;
 
@@ -59,10 +58,26 @@ pub fn startup(app_name: &str) {
 
 fn write(level: &str, subsystem: &str, message: &str) {
     append(&format!(
-        "[{}] - [{level}] [{}] {message}\n",
+        "[{}] - [{level}] [{}] {}\n",
         now_iso(),
-        subsystem.to_uppercase()
+        subsystem.to_uppercase(),
+        sanitize_message(message)
     ));
+}
+
+/// Escapes control characters so logged text (which may contain externally
+/// sourced values such as a release tag) cannot forge log lines.
+fn sanitize_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\u{{{:04X}}}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Appends one block, rotating first if it would exceed the size cap.
@@ -117,35 +132,7 @@ fn rename_if_present(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Returns the current UTC time as an ISO 8601 timestamp with milliseconds.
 fn now_iso() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let millis = now.subsec_millis();
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// Converts a day count since the Unix epoch into a civil date.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    crate::clock::iso_utc(crate::clock::now_epoch())
 }
 
 #[cfg(test)]
@@ -220,9 +207,30 @@ mod tests {
     }
 
     #[test]
+    fn messages_sanitize_control_characters() {
+        assert_eq!(sanitize_message("plain"), "plain");
+        assert_eq!(
+            sanitize_message("bad\n[ERROR] forged\ttag"),
+            "bad\\u{000A}[ERROR] forged\\u{0009}tag"
+        );
+        assert_eq!(sanitize_message("v2.3.0-rc.1"), "v2.3.0-rc.1");
+    }
+
+    #[test]
     fn civil_dates_match_known_days() {
+        use crate::clock::civil_from_days;
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(civil_from_days(20_746), (2026, 10, 20));
+    }
+
+    #[test]
+    fn utc_helpers_format_known_instants() {
+        use crate::clock::{date_utc, iso_utc};
+        assert_eq!(iso_utc(0.0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(1_796_083_200.5), "2026-12-01T00:00:00.500Z");
+        assert_eq!(date_utc(1_796_083_200.0), "2026-12-01");
+        assert_eq!(date_utc(1_796_169_599.0), "2026-12-01");
+        assert_eq!(date_utc(1_796_169_600.0), "2026-12-02");
     }
 }

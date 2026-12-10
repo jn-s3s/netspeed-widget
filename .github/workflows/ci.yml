@@ -26,6 +26,29 @@ jobs:
             - name: Rust quality checks
               uses: ./.github/actions/rust-checks
 
+    arm64-check:
+        name: ARM64 target compiles
+        runs-on: windows-latest
+        steps:
+            - name: Checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+            - name: Provision configured Rust toolchain and ARM64 target
+              shell: pwsh
+              run: |
+                  rustup show active-toolchain
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  rustup target add aarch64-pc-windows-msvc
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            - name: Check the ARM64 target
+              shell: pwsh
+              run: |
+                  cargo check --locked --target aarch64-pc-windows-msvc
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  cargo clippy --locked --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     msrv:
         name: Minimum supported Rust
         runs-on: windows-latest

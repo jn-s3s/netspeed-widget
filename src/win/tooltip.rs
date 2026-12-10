@@ -1,4 +1,5 @@
-//! Native, non-activating hover details. Text storage outlives the native tool.
+//! Native, non-activating, click-through hover details. Text storage outlives
+//! the native tool.
 
 use crate::win::gdi::to_wide;
 use windows::core::{PCWSTR, PWSTR};
@@ -9,7 +10,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub struct Tooltip {
@@ -31,7 +32,9 @@ impl Tooltip {
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                // Click-through: a visible tip must never hit-test, or it would
+                // swallow the clicks and double-clicks aimed at the widget.
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
                 TOOLTIPS_CLASSW,
                 PCWSTR::null(),
                 WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
@@ -188,14 +191,19 @@ mod tests {
             let mut tooltip = Tooltip::new(owner, 224, 48)
                 .expect("native tooltip must initialize common controls");
             let hwnd = tooltip.hwnd;
+            let exstyle = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+            ) as u32;
             assert_ne!(
-                windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                ) as u32
-                    & WS_EX_TOPMOST.0,
+                exstyle & WS_EX_TOPMOST.0,
                 0,
                 "hover details must stack above the taskbar without activation"
+            );
+            assert_ne!(
+                exstyle & WS_EX_TRANSPARENT.0,
+                0,
+                "hover tip must be click-through so it never swallows widget clicks"
             );
             assert_eq!(
                 SendMessageW(
