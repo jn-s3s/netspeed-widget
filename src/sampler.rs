@@ -121,6 +121,12 @@ impl NetSampler {
             state.session_up_bytes as f64 / 1_000_000.0,
         )
     }
+
+    /// Returns `(download, upload)` raw octets since the first baseline.
+    pub fn session_totals_bytes(&self) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        (state.session_down_bytes, state.session_up_bytes)
+    }
 }
 
 /// Folds one counter reading into rates, session totals and history.

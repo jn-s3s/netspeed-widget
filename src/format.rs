@@ -165,4 +165,59 @@ mod tests {
             "<0.01"
         );
     }
+
+    #[test]
+    fn rate_formatter_tiers_follow_the_value_in_both_directions() {
+        let mut formatter = RateFormatter::default();
+        // Climb from Kbps through Gbps.
+        assert_eq!(formatter.format(Some(0.5), SpeedUnits::Bits).unit, "Kbps");
+        assert_eq!(formatter.format(Some(500.0), SpeedUnits::Bits).unit, "Mbps");
+        assert_eq!(
+            formatter.format(Some(2_500.0), SpeedUnits::Bits).unit,
+            "Gbps"
+        );
+        // Bytes are Mbps/8 but keep the same tier labels.
+        assert_eq!(
+            formatter.format(Some(8_000.0), SpeedUnits::Bytes).unit,
+            "GB/s"
+        );
+        // The 10% release margin: 890 Mbps drops to Kbps only below 900 Kbps... it
+        // is still Mbps; going lower moves down a tier.
+        assert_eq!(formatter.format(Some(0.5), SpeedUnits::Bits).unit, "Kbps");
+        // Zero resets to the Mbps tier immediately.
+        formatter.format(Some(2_500.0), SpeedUnits::Bits);
+        assert_eq!(formatter.format(Some(0.0), SpeedUnits::Bits).unit, "Mbps");
+        // Missing or invalid readings show the placeholder but keep the tier.
+        assert_eq!(formatter.format(None, SpeedUnits::Bits).value, "—");
+        assert_eq!(formatter.format(Some(-3.0), SpeedUnits::Bits).value, "—");
+        assert_eq!(
+            formatter.format(Some(f64::NAN), SpeedUnits::Bits).value,
+            "—"
+        );
+        assert_eq!(formatter.format(None, SpeedUnits::Bits).unit, "Mbps");
+        // The top tier saturates instead of overflowing.
+        let top = formatter.format(Some(2_000_000_000.0), SpeedUnits::Bits);
+        assert_eq!(top.unit, "Tbps");
+        assert_eq!(top.value, "999+");
+    }
+
+    #[test]
+    fn labels_have_stable_placeholders() {
+        assert_eq!(speedtest_label(""), "Last speedtest: --");
+        assert_eq!(speedtest_label("  "), "Last speedtest: --");
+        assert_eq!(
+            speedtest_label("Last speedtest: 1 D"),
+            "Last speedtest: 1 D"
+        );
+        assert_eq!(
+            hotkey_label(true, "ctrl+shift+n"),
+            "Change visibility shortcut… (Ctrl+Shift+N)"
+        );
+        assert_eq!(
+            hotkey_label(false, "ctrl+shift+n"),
+            "Change visibility shortcut… (none active)"
+        );
+        assert_eq!(transfer_label(0.0), "0.0 MB");
+        assert_eq!(transfer_label(9_999.9), "10.00 GB");
+    }
 }

@@ -54,4 +54,19 @@ mod tests {
         let due = next_speedtest_due(None, 2_000.0, 100.0, 20.0);
         assert_eq!(due, 2_020.0);
     }
+
+    #[test]
+    fn a_result_due_exactly_now_uses_the_startup_grace() {
+        let record = SpeedtestRecord {
+            down_mbps: 100.0,
+            up_mbps: 50.0,
+            ts: 1_000.0,
+        };
+        // due == now is not "in the future", so the grace applies.
+        let due = next_speedtest_due(Some(&record), 1_100.0, 100.0, 20.0);
+        assert_eq!(due, 1_120.0);
+        // One second earlier the interval still holds.
+        let due = next_speedtest_due(Some(&record), 1_099.999, 100.0, 20.0);
+        assert_eq!(due, 1_100.0);
+    }
 }

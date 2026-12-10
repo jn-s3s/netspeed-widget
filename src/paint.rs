@@ -547,7 +547,7 @@ mod tests {
                 };
                 let palette = crate::theme::palette_for("Default");
                 let width = widget_width(view.layout, true, 0, &fonts);
-                let mut graph = TrafficGraph::new();
+                let mut graph = TrafficGraph::default();
                 let mut render = || {
                     let mut canvas = Canvas::new(width, height);
                     paint(&mut canvas, &fonts, &view, &palette, &mut graph);
@@ -613,7 +613,7 @@ mod tests {
                                 &fonts,
                                 &view,
                                 &palette,
-                                &mut TrafficGraph::new(),
+                                &mut TrafficGraph::default(),
                             );
                             assert!(fonts.value.measure(&status.label()) <= fonts.status_width);
                             // Every covered text pixel must use the same alert hue,
@@ -697,7 +697,7 @@ mod tests {
                     resources: &[],
                 },
                 &palette,
-                &mut TrafficGraph::new(),
+                &mut TrafficGraph::default(),
             );
             let mut expected = Canvas::new(width, 1);
             expected.fill_rounded_rect(
@@ -775,7 +775,7 @@ mod tests {
                     &fonts,
                     &view,
                     &palette,
-                    &mut TrafficGraph::new(),
+                    &mut TrafficGraph::default(),
                 );
                 canvases.push(canvas);
             }
@@ -839,7 +839,7 @@ mod tests {
                     &fonts,
                     &view,
                     &crate::theme::palette_for("Default"),
-                    &mut TrafficGraph::new(),
+                    &mut TrafficGraph::default(),
                 );
                 assert_eq!(canvas.pixels()[3], 0);
                 assert!(canvas
@@ -884,7 +884,7 @@ mod tests {
             &fonts,
             &view,
             &crate::theme::palette_for("Dark"),
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         let mut fresh = Canvas::new(width, height);
         paint(
@@ -892,7 +892,7 @@ mod tests {
             &fonts,
             &view,
             &transparent,
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         assert_ne!(
             recycled.pixels(),
@@ -905,7 +905,7 @@ mod tests {
             &fonts,
             &view,
             &transparent,
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         assert_eq!(
             recycled.pixels(),
@@ -968,7 +968,7 @@ mod tests {
             &fonts,
             &view,
             &palette,
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         // Ensure pixels are drawn in the canvas
         assert!(canvas
@@ -1000,7 +1000,7 @@ mod tests {
             &fonts,
             &healthy_view,
             &palette,
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         assert!(healthy_canvas.pixels().iter().any(|&b| b > 0));
     }
@@ -1035,7 +1035,7 @@ mod tests {
             &fonts,
             &healthy_view,
             &palette,
-            &mut TrafficGraph::new(),
+            &mut TrafficGraph::default(),
         );
         // Meters are the trailing content: every pixel after the zero-meter
         // layout width must be identical, whatever the network readouts do.
@@ -1071,7 +1071,7 @@ mod tests {
                 &fonts,
                 &alert_view,
                 &palette,
-                &mut TrafficGraph::new(),
+                &mut TrafficGraph::default(),
             );
             if matches!(status, DisplayState::Failed) && intensity == 1.0 {
                 assert_ne!(

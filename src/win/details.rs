@@ -31,6 +31,8 @@ pub struct Snapshot {
     pub palette: Palette,
     pub fill: bool,
     pub testing: bool,
+    /// The traffic graph's time window in seconds.
+    pub graph_window_sec: f64,
 }
 
 struct PanelState {
@@ -44,6 +46,7 @@ struct PanelState {
     scale: f32,
     run_command: u32,
     settings_command: u32,
+    export_command: u32,
 }
 
 /// Physical-pixel regions, derived from font metrics and the actual client area.
@@ -202,6 +205,7 @@ pub fn toggle(
     snapshot: Snapshot,
     run_command: u32,
     settings_command: u32,
+    export_command: u32,
 ) {
     // Clicking the taskbar first deactivates the panel, then delivers mouse-up.
     // Do not interpret that close click as a request to reopen it immediately.
@@ -225,8 +229,8 @@ pub fn toggle(
     let title = to_wide("NetSpeed - Network details");
     let scale = dpi.max(96) as f32 / 96.0;
     let state = Box::new(PanelState {
+        graph: TrafficGraph::new(snapshot.graph_window_sec),
         snapshot,
-        graph: TrafficGraph::new(),
         body: HWND::default(),
         owner,
         font: LabelFont::new("Segoe UI", 13.0 * scale, 400),
@@ -235,6 +239,7 @@ pub fn toggle(
         scale,
         run_command,
         settings_command,
+        export_command,
     });
     let pointer = Box::into_raw(state);
     unsafe {
@@ -247,7 +252,7 @@ pub fn toggle(
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
-        let width = (340.0 * scale).round() as i32;
+        let width = (440.0 * scale).round() as i32;
         let height = (490.0 * scale).round() as i32;
         let monitor = windows::Win32::Graphics::Gdi::MonitorFromRect(
             &anchor,
@@ -334,7 +339,10 @@ unsafe fn build_controls(hwnd: HWND, state: &mut PanelState) {
     if let Some(font) = &state.control_font {
         font.apply_to(state.body);
     }
-    for (index, label) in ["&Run speedtest", "&Settings", "&Close"].iter().enumerate() {
+    for (index, label) in ["&Run speedtest", "&Settings", "&Export CSV", "&Close"]
+        .iter()
+        .enumerate()
+    {
         let class = to_wide("BUTTON");
         let label = to_wide(label);
         // SAFETY: hwnd is the live panel parent; both terminated strings live
@@ -345,9 +353,9 @@ unsafe fn build_controls(hwnd: HWND, state: &mut PanelState) {
                 PCWSTR(class.as_ptr()),
                 PCWSTR(label.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                (16.0 * s + index as f32 * (layout.width + 8.0 * s) / 3.0).round() as i32,
+                (16.0 * s + index as f32 * (layout.width + 8.0 * s) / 4.0).round() as i32,
                 layout.buttons_y.round() as i32,
-                ((layout.width - 16.0 * s) / 3.0).round() as i32,
+                ((layout.width - 24.0 * s) / 4.0).round() as i32,
                 (28.0 * s) as i32,
                 hwnd,
                 HMENU((index + 1) as *mut _),
@@ -423,7 +431,10 @@ unsafe extern "system" fn panel_proc(
                 canvas.draw_text(
                     16.0 * s,
                     layout.traffic_y,
-                    "Traffic · last 60 seconds",
+                    &format!(
+                        "Traffic · last {} seconds",
+                        state.graph.window_sec().round() as u32
+                    ),
                     font,
                     palette.fg,
                 );
@@ -442,7 +453,7 @@ unsafe extern "system" fn panel_proc(
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            if !(1..=3).contains(&id) || wparam.0 >> 16 != BN_CLICKED as usize {
+            if !(1..=4).contains(&id) || wparam.0 >> 16 != BN_CLICKED as usize {
                 return LRESULT(0);
             }
             // SAFETY: The installed Box is live on the UI thread; the borrow
@@ -451,6 +462,7 @@ unsafe extern "system" fn panel_proc(
             let command = match id {
                 1 => Some(state.run_command),
                 2 => Some(state.settings_command),
+                3 => Some(state.export_command),
                 _ => None,
             };
             let owner = state.owner;
@@ -522,6 +534,7 @@ mod tests {
             palette: crate::theme::palette_for("Default"),
             fill: false,
             testing: false,
+            graph_window_sec: 60.0,
         }
     }
 
@@ -542,6 +555,7 @@ mod tests {
                 snapshot(),
                 100,
                 101,
+                102,
             );
             let hwnd = PANEL.get();
             assert!(!hwnd.is_invalid());
@@ -560,12 +574,15 @@ mod tests {
                 assert!(layout.body.bottom() < layout.buttons_y);
                 assert!(layout.body.height >= 180.0 * state.scale);
                 assert!(layout.buttons_y + 28.0 * state.scale < client.bottom as f32);
-                let long = title.fit("↓ 123456789.99 GB/s    ↑ 123456789.99 GB/s", layout.width);
+                let long = title.fit(
+                    "↓ 123456789.99 GB/s    ↑ 123456789.99 GB/s    extra padding to overflow the heading",
+                    layout.width,
+                );
                 assert!(long.ends_with('…'));
                 assert!(title.measure(&long) <= layout.width);
                 let mut origin = windows::Win32::Foundation::POINT::default();
                 assert!(windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).as_bool());
-                for id in [1, 2, 3, 10] {
+                for id in [1, 2, 3, 4, 10] {
                     let control = GetDlgItem(hwnd, id).unwrap();
                     assert!(IsWindowVisible(control).as_bool());
                     let mut bounds = RECT::default();
@@ -621,6 +638,7 @@ mod tests {
                 snapshot(),
                 100,
                 101,
+                102,
             );
             let hwnd = PANEL.get();
             assert!(!hwnd.is_invalid());
@@ -689,6 +707,7 @@ mod tests {
                     data,
                     100,
                     101,
+                    102,
                 );
                 let hwnd = PANEL.get();
                 assert!(!hwnd.is_invalid());
@@ -737,7 +756,7 @@ mod tests {
             right: 324,
             bottom: 748,
         };
-        toggle(HWND::default(), anchor, 96, snapshot(), 100, 101);
+        toggle(HWND::default(), anchor, 96, snapshot(), 100, 101, 102);
         let hwnd = PANEL.get();
         assert!(!hwnd.is_invalid());
         unsafe {

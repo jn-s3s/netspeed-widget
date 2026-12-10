@@ -12,9 +12,9 @@ disk activity and storage space.
 
 ## Run
 
-Download and run the Windows x64 `.exe` release. It needs no installer or
-additional runtime. Releases also include a ZIP with the executable, README
-and license.
+Download and run the Windows x64 or ARM64 `.exe` release matching your machine.
+It needs no installer or additional runtime. Releases also include a ZIP with
+the executable, README and license for each architecture.
 
 For source builds, install Rust through rustup and the Visual Studio C++ build
 tools, including the Windows SDK. Run this from the repository folder; rustup
@@ -28,21 +28,25 @@ cargo run --locked
 
 - Choose automatic placement under **Taskbar** in the context menu. The widget cannot be dragged.
 - Hover for live traffic, probe details, session totals, the last speedtest, and system resource and drive storage summaries when resource meters are enabled.
-- Click to open or close Network details. The panel has a larger graph,
-  Run speedtest, Settings and Close buttons; Tab navigates controls
-  and Escape dismisses it. Clicking elsewhere dismisses the panel too.
+- Click (or double-click) to open or close Network details. The panel has a
+  larger graph, Run speedtest, Settings, Export CSV and Close buttons; Tab
+  navigates controls and Escape dismisses it. Clicking elsewhere dismisses the
+  panel too. The hover tip is click-through and dismisses on click, so it never
+  blocks these clicks.
 - Start a manual speedtest with Run speedtest in the Network details panel.
 - Right-click the widget or tray icon to open **Network details**, **Show widget** or **Quit**.
-  **Appearance** contains layout, units, theme, background, graph, visual effects and resource meters (with individual toggles for CPU, memory, disk activity and storage space).
+  **Appearance** contains layout, units, theme, background, graph, graph window, visual effects and resource meters (with individual toggles for CPU, memory, disk activity and storage space).
   **Taskbar** contains placement and, when multiple taskbars are available, **Display**.
-  **Preferences** contains startup, the visibility shortcut and **Check for updates…**. When a newer GitHub release is available, a release link also appears in the root menu and Network details. The Network details panel's
+  **Preferences** contains startup, the visibility shortcut, the latency probe target, the speedtest server, notifications, self-updates and **Check for updates…**. When a newer GitHub release is available, a release link also appears in the root menu and Network details, together with **Download and install** (which stages the matching x64/ARM64 executable and offers **Restart to apply**) when **Offer self-updates** is on. The Network details panel's
   **Settings** button opens this menu even when the widget has no room to appear.
 - Ctrl+Shift+Alt+N toggles visibility. Change it under **Preferences → Change visibility shortcut…**.
 - Click the tray icon to show or hide the widget.
 
 Settings are stored in `%APPDATA%\NetSpeedWidget\config.json`. The log is
 `log.txt` in the same folder; it rotates before a write would exceed 2 MB and
-keeps two backups. Settings are cached, so quit the app before editing the file.
+keeps two backups. The persistent traffic history is `history.json` in the same
+folder (90 days of daily totals plus the last 50 speedtests). Settings are
+cached, so quit the app before editing the files.
 Missing or mistyped fields use defaults. If the whole file is unreadable or
 invalid JSON, the app uses defaults and refuses to save changes until it can
 read the file again.
@@ -137,7 +141,8 @@ nonzero readings use `<0.01` in the displayed unit. Traffic samples more than
 three seconds old are treated as unavailable. Displayed rates are smoothed;
 zero traffic resets the readout to zero immediately.
 
-The graph shows a fixed 60-second time window with a shared automatic download/
+The graph shows a configurable time window (30 seconds, 1, 2 or 5 minutes,
+chosen under **Appearance → Graph window**) with a shared automatic download/
 upload scale. It uses thin lines without a grid or border; Shade download area
 adds a 30%-opacity download-colored fill and is disabled in high contrast.
 At idle or very low download rates, there is little area to shade, so the
@@ -145,9 +150,12 @@ difference can still be small. Per-pixel peaks preserve brief bursts,
 missing intervals leave gaps, and scale decay follows sample time, not repaints.
 Graph height shows relative activity, not connection-capacity utilization.
 
-Network details includes recent peaks, session totals, and the last measured
-speedtest's age and provider, when available. Passive estimates are shown
-separately from saved measurements. The native,
+Network details includes recent peaks for the selected window, session totals,
+a persistent history summary (today, yesterday, last 7 days and the saved
+speedtest count), and the last measured speedtest's age, provider and server,
+when available. Passive estimates are shown separately from saved measurements.
+**Export CSV** writes the whole persistent history (daily totals and the
+speedtest log) to a file you choose. The native,
 read-only details text can be focused, scrolled and copied with the keyboard.
 
 ## Taskbar integration
@@ -190,15 +198,20 @@ Windows IP Helper counters are sampled on a background thread once a second.
 The app sums counters across all interfaces, so these rates and session totals
 are not limited to one adapter or to Internet traffic. Traffic passing through
 multiple interfaces, such as a VPN and its underlying adapter, can be counted
-more than once.
+more than once. Each new sample is folded into the persistent daily history in
+`history.json` (90 days kept).
 
-Latency uses a TCP connection to `1.1.1.1:443`, followed by a two-second wait
-between probes. If TCP fails, the app tries one ICMP ping using Windows' system
-`ping.exe`. Every layout shows numeric TCP latency below 80 ms, `SLOW`
-at 80 ms or above, `CHECK` when TCP fails but ICMP responds, or `FAIL` when both
-probes fail. A failed probe does not prove that all internet access is unavailable.
-Warnings use amber text and failures use red, except in high contrast. Hover or
-open Network details for an explanation.
+Latency uses a TCP connection to the configured probe target (`1.1.1.1:443` by
+default; change it under **Preferences → Latency probe target…**), followed by
+a two-second wait between probes. Targets use `host:port`. Put IPv6 addresses
+in brackets, such as `[::1]:443`; leave the prompt empty to restore the default.
+If TCP fails, the app tries one ICMP ping
+using Windows' system `ping.exe` against the same host. Every layout shows
+numeric TCP latency below 80 ms, `SLOW` at 80 ms or above, `CHECK` when TCP
+fails but ICMP responds, or `FAIL` when both probes fail. A failed probe does
+not prove that all internet access is unavailable. Warnings use amber text and
+failures use red, except in high contrast. Hover or open Network details for an
+explanation.
 
 The status is `—` before the first result or when the result is more than ten
 seconds old. During speedtests, `TEST` replaces the probe status and suppresses
@@ -206,8 +219,10 @@ alert colors and animation without changing recorded probe health.
 
 Speedtests run manually or every four hours after a measured result. On launch,
 an overdue or missing result gets a 20-second grace period. The app uses a
-built-in HTTPS transfer test against `speed.cloudflare.com`, with no external
-runtime needed.
+built-in HTTPS transfer test against `https://speed.cloudflare.com` by default;
+change the base URL (any HTTPS service exposing `/__down` and `/__up`) under
+**Preferences → Speedtest server…** — leaving the field empty resets it to the
+default. Measured results are also kept in the persistent speedtest log.
 
 If the active test fails, the app watches system counters for ten seconds. It
 reports a passive estimate only if download or upload averages at least 1 Mbps.
@@ -221,6 +236,22 @@ that service, not guaranteed line capacity.
 Release checks query `api.github.com` 30 seconds after launch and every 12 hours
 after a completed check (retrying after 60 minutes on failure), or manually via
 **Preferences → Check for updates…**. Draft and pre-release entries are ignored.
+When a newer release is published, **Download and install** (root menu, next to
+the release link) downloads the executable asset matching this machine's
+architecture over HTTPS from the release page only, verifies its `MZ` and `PE`
+headers, and swaps it in for the next launch: the running exe is renamed to
+`netspeed-widget.old` and removed on the following start. Releases are not
+code-signed, so the download is only accepted from the repository's own
+`releases/download` URLs. **Restart to apply** relaunches the staged build, and
+restores `netspeed-widget.old` if relaunching it fails.
+
+## Notifications
+
+Under **Preferences → Notifications**, tray balloon alerts can be turned off
+entirely, configured to fire when the latency probe fails, and set to fire when
+download speed stays below a chosen Mbps threshold. Each condition notifies at
+most once every 15 minutes while it persists. An available update also raises
+an informational balloon when notifications are enabled.
 
 ## System resource measurements
 
@@ -262,7 +293,10 @@ cargo doc --locked --workspace --no-deps
 ```
 
 The standalone executable is `target\release\netspeed-widget.exe`, with its icon
-and version embedded. Release builds do not open a console window.
+and version embedded. Release builds do not open a console window. The release
+workflow builds both `x86_64-pc-windows-msvc` (x64) and `aarch64-pc-windows-msvc`
+(ARM64) executables and publishes an `.exe` plus a ZIP for each; CI also
+compile-checks the ARM64 target on every run.
 
 The Windows lifecycle test launches the real application with isolated settings,
 checks taskbar parenting and child-window styles, verifies that mouse movement
@@ -273,13 +307,18 @@ the current Windows session has no Explorer taskbar.
 
 ## Source layout
 
-- `src/app.rs`: Win32 controller, widget, interactions and timers.
-- `src/win/`: taskbar discovery and attachment, occupancy scans, startup
-  registration, tray, menu, dialog and GDI helpers.
+- `src/app/`: Win32 controller, split into `mod.rs` (state and `run`), `embed`
+  (taskbar attachment and placement), `window` (window procedures), `timers`
+  (refresh ticks and measurement folding), `render` (painting, repaint skipping
+  and the details panel), `menus` (context menus, commands and dialogs) and
+  `workers` (speedtest, update and export jobs).
+- `src/win/`: taskbar discovery and attachment, occupancy scans (`win/placement/`:
+  `events`, `scan`, `geometry`), startup registration, tray, menu, dialog and GDI helpers.
 - `src/win/details.rs`, `src/win/tooltip.rs`, `src/win/appearance.rs`: native
   details panel, hover information and Windows appearance detection.
 - `src/canvas.rs`, `src/paint.rs`, `src/graph.rs`, `src/theme.rs`: rendering.
-- `src/sampler.rs`, `src/latency.rs`, `src/speedtest.rs`, `src/system.rs`, `src/update.rs`: background measurements and GitHub release checks.
+- `src/sampler.rs`, `src/latency.rs`, `src/speedtest.rs`, `src/system.rs`, `src/update.rs`: background measurements, GitHub release checks and self-update staging.
+- `src/history.rs`, `src/alerts.rs`: persistent traffic history and threshold alert decisions.
 - `src/config.rs`, `src/paths.rs`, `src/logger.rs`: persistent state and logging.
 - `src/format.rs`, `src/hotkey.rs`, `src/schedule.rs`, `src/clock.rs`: formatting,
   shortcut parsing, scheduling and shared time helpers.
@@ -289,8 +328,9 @@ the current Windows session has no Explorer taskbar.
 
 CI and release builds run the same Rust checks on Windows. Release tags must
 match `Cargo.toml` and the newest dated changelog entry. The release workflow
-attaches both a standalone x64 executable and a ZIP containing the executable,
-README and license to a draft; publication remains a maintainer action.
+attaches a standalone executable and a ZIP containing the executable, README
+and license for both x64 and ARM64 to a draft; publication remains a maintainer
+action.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and release conventions,
 [SECURITY.md](SECURITY.md) for private vulnerability reporting, and

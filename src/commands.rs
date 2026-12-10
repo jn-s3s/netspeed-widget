@@ -52,6 +52,26 @@ pub const CMD_TOGGLE_RESOURCE_MEM: u32 = 1118;
 pub const CMD_TOGGLE_RESOURCE_DISK_IO: u32 = 1119;
 /// Toggles the Disk storage space meter.
 pub const CMD_TOGGLE_RESOURCE_DISK_SPACE: u32 = 1120;
+/// Opens a dialog to set the latency probe target (host and port).
+pub const CMD_SET_PROBE_TARGET: u32 = 1017;
+/// Opens a dialog to set the speedtest endpoint.
+pub const CMD_SET_SPEEDTEST_ENDPOINT: u32 = 1018;
+/// Toggles all alert notifications.
+pub const CMD_TOGGLE_NOTIFICATIONS: u32 = 1019;
+/// Toggles failed-probe notifications.
+pub const CMD_TOGGLE_NOTIFY_PROBE_FAILURE: u32 = 1020;
+/// Opens a dialog to set the download-speed notification threshold.
+pub const CMD_SET_SPEED_THRESHOLD: u32 = 1021;
+/// Toggles offering in-app self-updates.
+pub const CMD_TOGGLE_SELF_UPDATE: u32 = 1022;
+/// Downloads the available update and stages it for the next launch.
+pub const CMD_DOWNLOAD_UPDATE: u32 = 1023;
+/// Restarts the app onto the staged update.
+pub const CMD_RESTART_FOR_UPDATE: u32 = 1024;
+/// Exports the persistent history to a CSV file chosen by the user.
+pub const CMD_EXPORT_CSV: u32 = 1025;
+/// First command ID reserved for graph windows, indexed by `GRAPH_WINDOWS_SEC`.
+pub const CMD_GRAPH_WINDOW_BASE: u32 = 1200;
 /// First command ID reserved for theme presets, indexed by preset order.
 pub const CMD_THEME_BASE: u32 = 2000;
 /// First command ID reserved for taskbar monitors, indexed by menu order.

@@ -2,9 +2,34 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Pushing a `v*` tag runs the release workflow, which builds the app and drafts a GitHub release with the packaged zip. Release notes use the matching entry here. Describe what changed for people running or building the app rather than listing pull requests.
+Pushing a `v*` tag runs the release workflow, which builds the app and drafts a GitHub release with the packaged executable and zip for each architecture (x64 and ARM64). Release notes use the matching entry here. Describe what changed for people running or building the app rather than listing pull requests.
 
 ## [Unreleased]
+
+### Added
+
+- Configurable latency probe target (`host:port`) under Preferences, applied live to the TCP/ICMP probes
+- Probe targets accept bracketed IPv6 literals such as `[::1]:443`; clearing the probe target prompt restores the default
+- Configurable traffic graph window (30 s / 1 / 2 / 5 min) under Appearance > Graph window
+- Configurable speedtest server (any HTTPS base exposing `/__down` and `/__up`) under Preferences; empty input resets to the default
+- Persistent traffic history (`history.json`: 90 days of daily totals, 50 speedtest results) with a summary in Network details and an Export CSV button
+- Tray balloon notifications for failed probes and download-below-threshold alerts, rate-limited and disableable under Preferences > Notifications
+- Self-update: Download and install fetches the architecture-matching release executable, swaps it in for the next launch and offers Restart to apply
+- ARM64 (`aarch64-pc-windows-msvc`) release artifacts and a CI compile check for the ARM64 target
+- Skip redundant widget repaints by hashing the visible frame signature
+- More unit tests for the pure logic (rate formatting, hotkey parsing, scheduling, graph windows, history, alerts, update asset selection)
+
+### Changed
+
+- Split `src/app.rs` into `src/app/` (`embed`, `window`, `timers`, `render`, `menus`, `workers`) and `src/win/placement.rs` into `src/win/placement/` (`events`, `scan`, `geometry`)
+- Network details panel is wider and has an Export CSV button; graph label follows the selected window
+- Preferences prompts use a bordered input with an example placeholder, optional unit, help line and Save/Cancel buttons; the visibility shortcut dialog shows the captured combo in a bordered box and the active shortcut; validation errors appear in red and respect high-contrast mode
+
+### Fixed
+
+- Hover tooltip no longer breaks click/double-click on the widget: the tip is click-through (`WS_EX_TRANSPARENT`) and dismisses on mouse-down, and a `WM_MOUSEMOVE` with the button held but no actual movement (posted when the tip is dismissed under the cursor) no longer cancels the pending click — only a real drag does
+- Ctrl/Alt+Enter can be assigned as the visibility shortcut again
+- Prompt dialogs reposition their input and buttons when moved between monitors with different scaling
 
 ## [2.2.1] - 2026-11-10
 

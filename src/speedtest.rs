@@ -1,8 +1,10 @@
 //! HTTPS throughput tests with a passive system-counter fallback.
 //!
-//! The active test downloads and uploads data at `speed.cloudflare.com`. If
-//! either direction fails, a ten-second counter sample can supply a passive
-//! estimate when at least one direction averages 1 Mbps or more.
+//! The active test downloads and uploads data at the configured endpoint (by
+//! default `https://speed.cloudflare.com`), expecting the `__down`/`__up`
+//! paths of a Cloudflare-style speedtest service. If either direction fails, a
+//! ten-second counter sample can supply a passive estimate when at least one
+//! direction averages 1 Mbps or more.
 //!
 //! Active results measure throughput to that service. Passive results describe
 //! incidental traffic across interfaces and must not be saved as measurements.
@@ -30,6 +32,69 @@ pub const SOURCE_HTTP: &str = "http-transfer";
 /// Provenance of the passive estimate.
 pub const SOURCE_PASSIVE: &str = "passive-estimate";
 
+/// Validates and normalizes a speedtest base endpoint.
+///
+/// Only HTTPS endpoints are accepted; the scheme is required so a mistyped
+/// value cannot downgrade the test to plain HTTP. A trailing slash is removed.
+///
+/// # Errors
+/// Returns a message when the endpoint is not an HTTPS URL with a host.
+pub fn normalize_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("The address must start with https://.".to_string());
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.is_empty() {
+        return Err("The address needs a host name.".to_string());
+    }
+    if host.len() > 253
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+    {
+        return Err("The host name is not valid.".to_string());
+    }
+    // An explicit :port must be a usable TCP port; bracketed IPv6 literals
+    // ([::1]:8443) are checked after the closing bracket. A ']' without a
+    // matching '[' is not a valid host.
+    if host.contains(']') && !host.starts_with('[') {
+        return Err("The host name is not valid.".to_string());
+    }
+    let port = if let Some(bracket_end) = host.find(']') {
+        host[bracket_end + 1..].strip_prefix(':')
+    } else {
+        host.split_once(':').map(|(_, port)| port)
+    };
+    if let Some(port) = port {
+        match port.parse::<u16>() {
+            Ok(value) if value > 0 => {}
+            _ => return Err("The port must be between 1 and 65535.".to_string()),
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// The host part of an endpoint, for display.
+pub fn endpoint_host(endpoint: &str) -> &str {
+    endpoint
+        .strip_prefix("https://")
+        .unwrap_or(endpoint)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(endpoint)
+}
+
+/// The download-test URL for an endpoint.
+pub fn download_url(endpoint: &str) -> String {
+    format!("{endpoint}/__down?bytes={HTTP_DOWNLOAD_BYTES}")
+}
+
+/// The upload-test URL for an endpoint.
+pub fn upload_url(endpoint: &str) -> String {
+    format!("{endpoint}/__up")
+}
+
 /// Active throughput or a passive estimate in megabits per second.
 ///
 /// `source` identifies the backend. [`SOURCE_PASSIVE`] marks incidental traffic;
@@ -50,19 +115,22 @@ impl SpeedtestResult {
 
 /// Tries the HTTPS test, then the passive estimate, returning the first result.
 ///
+/// `endpoint` is a validated base URL such as the default
+/// `https://speed.cloudflare.com`.
+///
 /// # Errors
 /// Returns a message listing the attempted backends if neither produces a result.
-pub fn measure_speed() -> Result<SpeedtestResult, String> {
-    let mut tried: Vec<&str> = Vec::new();
-    if let Some(result) = measure_http() {
+pub fn measure_speed(endpoint: &str) -> Result<SpeedtestResult, String> {
+    let mut tried: Vec<String> = Vec::new();
+    if let Some(result) = measure_http(endpoint) {
         return Ok(result);
     }
-    tried.push(SOURCE_HTTP);
+    tried.push(format!("{SOURCE_HTTP} ({endpoint})"));
 
     if let Some(result) = measure_passive_estimate() {
         return Ok(result);
     }
-    tried.push(SOURCE_PASSIVE);
+    tried.push(SOURCE_PASSIVE.to_string());
 
     Err(format!(
         "no speedtest result; every backend failed or gave nothing: {}",
@@ -70,17 +138,20 @@ pub fn measure_speed() -> Result<SpeedtestResult, String> {
     ))
 }
 
-/// Measures download and upload throughput over HTTPS at `speed.cloudflare.com`.
-fn measure_http() -> Option<SpeedtestResult> {
-    logger::info("speedtest", "backend: http transfer test");
-    let down = match http_download_speed() {
+/// Measures download and upload throughput over HTTPS at the given endpoint.
+fn measure_http(endpoint: &str) -> Option<SpeedtestResult> {
+    logger::info(
+        "speedtest",
+        &format!("backend: http transfer test against {endpoint}"),
+    );
+    let down = match http_download_speed(endpoint) {
         Ok(value) => value,
         Err(err) => {
             logger::warning("speedtest", &err);
             return None;
         }
     };
-    let up = match http_upload_speed() {
+    let up = match http_upload_speed(endpoint) {
         Ok(value) => value,
         Err(err) => {
             logger::warning("speedtest", &err);
@@ -101,8 +172,8 @@ fn measure_http() -> Option<SpeedtestResult> {
 ///
 /// # Errors
 /// Returns an error if the request fails or fewer than [`HTTP_MIN_BYTES`] arrive.
-fn http_download_speed() -> Result<f64, String> {
-    let url = format!("https://speed.cloudflare.com/__down?bytes={HTTP_DOWNLOAD_BYTES}");
+fn http_download_speed(endpoint: &str) -> Result<f64, String> {
+    let url = download_url(endpoint);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
@@ -113,7 +184,9 @@ fn http_download_speed() -> Result<f64, String> {
         .get(&url)
         .call()
         .map_err(|err| format!("http download failed: {err}"))?;
-    let mut reader = response.into_reader();
+    // Cap the read client-side: the ?bytes= parameter is only a request, a
+    // server could ignore it and stream more.
+    let mut reader = response.into_reader().take(HTTP_DOWNLOAD_BYTES + 1);
     let mut buffer = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -132,6 +205,9 @@ fn http_download_speed() -> Result<f64, String> {
             }
         }
     }
+    if total > HTTP_DOWNLOAD_BYTES {
+        return Err("speedtest download exceeded the requested size".to_string());
+    }
     if total < HTTP_MIN_BYTES {
         return Err("http download returned nothing".to_string());
     }
@@ -146,8 +222,8 @@ fn http_download_speed() -> Result<f64, String> {
 ///
 /// # Errors
 /// Returns an error if the calibration upload fails.
-fn http_upload_speed() -> Result<f64, String> {
-    let url = "https://speed.cloudflare.com/__up";
+fn http_upload_speed(endpoint: &str) -> Result<f64, String> {
+    let url = upload_url(endpoint);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
@@ -157,7 +233,7 @@ fn http_upload_speed() -> Result<f64, String> {
         let payload = vec![0u8; bytes];
         let start = Instant::now();
         agent
-            .post(url)
+            .post(&url)
             .send_bytes(&payload)
             .map_err(|err| format!("http upload failed: {err}"))?;
         Ok(start.elapsed())
@@ -221,6 +297,7 @@ fn measure_passive_estimate() -> Option<SpeedtestResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_SPEEDTEST_ENDPOINT;
 
     #[test]
     fn upload_adapts_to_a_one_megabit_uplink_without_hitting_the_deadline() {
@@ -280,5 +357,44 @@ mod tests {
             source: SOURCE_PASSIVE,
         };
         assert!(!result.measured());
+    }
+
+    #[test]
+    fn endpoints_are_normalized_and_urls_follow_the_base() {
+        assert_eq!(
+            normalize_endpoint(" https://speed.cloudflare.com/ ").unwrap(),
+            "https://speed.cloudflare.com"
+        );
+        assert_eq!(
+            normalize_endpoint("https://example.com:8443/speed/").unwrap(),
+            "https://example.com:8443/speed"
+        );
+        assert!(normalize_endpoint("http://speed.cloudflare.com").is_err());
+        assert!(normalize_endpoint("speed.cloudflare.com").is_err());
+        assert!(normalize_endpoint("https://").is_err());
+        assert!(normalize_endpoint("https://bad host/").is_err());
+        assert!(normalize_endpoint("https://user@host/").is_err());
+        // Ports, when present, must be numeric and in range.
+        assert!(normalize_endpoint("https://example.com:abc/").is_err());
+        assert!(normalize_endpoint("https://example.com:99999/").is_err());
+        assert!(normalize_endpoint("https://example.com:0/").is_err());
+        assert_eq!(
+            normalize_endpoint("https://[::1]:8443/").unwrap(),
+            "https://[::1]:8443"
+        );
+        assert!(normalize_endpoint("https://[::1]:abc/").is_err());
+        assert!(normalize_endpoint("https://ex]ample.com:99999/").is_err());
+        assert_eq!(
+            endpoint_host(DEFAULT_SPEEDTEST_ENDPOINT),
+            "speed.cloudflare.com"
+        );
+        assert_eq!(
+            download_url("https://example.com"),
+            format!("https://example.com/__down?bytes={HTTP_DOWNLOAD_BYTES}")
+        );
+        assert_eq!(
+            upload_url("https://example.com/speed"),
+            "https://example.com/speed/__up"
+        );
     }
 }

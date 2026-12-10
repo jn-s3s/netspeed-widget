@@ -172,6 +172,7 @@ fn assert_menu_organization(popup: HWND) {
         &appearance_labels[6..],
         &[
             "Shade download area",
+            "Graph window",
             "Animate error indicator",
             "",
             "Resource meters"
@@ -211,14 +212,29 @@ fn assert_menu_organization(popup: HWND) {
     assert!(pref_labels[1].starts_with("Change visibility shortcut…"));
     assert_eq!(unsafe { GetMenuItemID(preferences, 1) }, CMD_CHANGE_HOTKEY);
     assert_eq!(pref_labels[2], "");
+    assert!(pref_labels[3].starts_with("Latency probe target…"));
+    assert!(pref_labels[4].starts_with("Speedtest server…"));
+    assert_eq!(pref_labels[5], "Notifications");
+    assert!(pref_labels[6].starts_with("Offer self-updates"));
+    assert_eq!(pref_labels[7], "");
     assert!(
-        pref_labels[3].starts_with("Check for updates…")
-            || pref_labels[3].starts_with("Checking for updates…")
+        pref_labels[8].starts_with("Check for updates…")
+            || pref_labels[8].starts_with("Checking for updates…")
     );
     assert!(matches!(
-        unsafe { GetMenuItemID(preferences, 3) },
+        unsafe { GetMenuItemID(preferences, 8) },
         CMD_CHECK_UPDATES | 0
     ));
+    let notifications = unsafe { GetSubMenu(preferences, 5) };
+    let notif_labels = labels(notifications);
+    assert_eq!(notif_labels[0], "Enable notifications");
+    assert_eq!(notif_labels[1], "Notify when the probe fails");
+    assert!(notif_labels[2].starts_with("Notify when download is below…"));
+    let graph_window = unsafe { GetSubMenu(appearance, 7) };
+    assert_eq!(
+        labels(graph_window),
+        ["30 seconds", "1 minute", "2 minutes", "5 minutes"]
+    );
     fn assert_max_depth(menu: HMENU, depth: usize) {
         assert!(depth <= 2, "more than two submenu levels");
         for index in 0..unsafe { GetMenuItemCount(menu) } {
@@ -604,6 +620,79 @@ fn widget_embeds_in_taskbar_with_automatic_placement() {
         assert!(Instant::now() < deadline, "Escape did not dismiss details");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Regression: dismissing the hover tip on button-down makes Windows post a
+    // WM_MOUSEMOVE with the button flag set at the same point; that stationary
+    // move must not cancel the pending click. A real displacement must.
+    std::thread::sleep(Duration::from_millis(400)); // let the deactivation guard expire
+    let click_at = |message: u32, wparam: usize, lparam: isize| {
+        let mut result = 0;
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(
+                    widget,
+                    message,
+                    WPARAM(wparam),
+                    LPARAM(lparam),
+                    SMTO_ABORTIFHUNG,
+                    2000,
+                    Some(&mut result),
+                )
+            }
+            .0,
+            0,
+            "widget did not answer message {message:#x}"
+        );
+    };
+    let point: isize = 12 | (10 << 16); // client point (12, 10)
+    click_at(WM_LBUTTONDOWN, 1, point);
+    click_at(WM_MOUSEMOVE, 1, point); // button held, cursor did not move
+    click_at(WM_LBUTTONUP, 0, point);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let visible = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) }
+            .map(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+            .unwrap_or(false);
+        if visible {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stationary MOUSEMOVE with button held cancelled the click"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Dismiss the panel again before the drag control.
+    if let Ok(details) = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) } {
+        let body = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(details, DETAILS_BODY_ID)
+        }
+        .unwrap();
+        unsafe {
+            PostMessageW(
+                body,
+                windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                WPARAM(0x1B),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { IsWindowVisible(details) }.as_bool() {
+            assert!(Instant::now() < deadline, "Escape did not dismiss details");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(400)); // let the deactivation guard expire
+
+    // Control: moving with the button held beyond the double-click rect cancels.
+    click_at(WM_LBUTTONDOWN, 1, point);
+    click_at(WM_MOUSEMOVE, 1, point + 100 + (100 << 16)); // dragged far away
+    click_at(WM_LBUTTONUP, 0, point);
+    std::thread::sleep(Duration::from_millis(300));
+    let opened = unsafe { FindWindowW(PCWSTR(details_class.as_ptr()), PCWSTR::null()) }
+        .map(|hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool())
+        .unwrap_or(false);
+    assert!(!opened, "a real drag must not toggle details");
     // Display preferences persist without disturbing taskbar parenting.
     for (command_id, key, value) in [
         (CMD_LAYOUT_COMPACT, "layout", "compact"),
@@ -632,12 +721,38 @@ fn widget_embeds_in_taskbar_with_automatic_placement() {
         (CMD_TOGGLE_RESOURCE_MEM, "show_memory", false),
         (CMD_TOGGLE_RESOURCE_DISK_IO, "show_disk_activity", false),
         (CMD_TOGGLE_RESOURCE_DISK_SPACE, "show_disk_storage", false),
+        (CMD_TOGGLE_NOTIFICATIONS, "notifications", false),
+        (CMD_TOGGLE_NOTIFICATIONS, "notifications", true),
+        (
+            CMD_TOGGLE_NOTIFY_PROBE_FAILURE,
+            "notify_probe_failure",
+            false,
+        ),
+        (
+            CMD_TOGGLE_NOTIFY_PROBE_FAILURE,
+            "notify_probe_failure",
+            true,
+        ),
+        (CMD_TOGGLE_SELF_UPDATE, "self_update", false),
+        (CMD_TOGGLE_SELF_UPDATE, "self_update", true),
     ] {
         command(controller, id);
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(config_dir.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(saved[key], value);
+    }
+    // Graph window choices persist as numbers, indexed by GRAPH_WINDOWS_SEC.
+    for (id, value) in [
+        (CMD_GRAPH_WINDOW_BASE + 2, 120_u32),
+        (CMD_GRAPH_WINDOW_BASE + 3, 300),
+        (CMD_GRAPH_WINDOW_BASE + 1, 60),
+    ] {
+        command(controller, id);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["graph_window_sec"], value);
     }
     command(controller, CMD_THEME_BASE);
     let saved: serde_json::Value =
