@@ -6,6 +6,8 @@ Pushing a `v*` tag runs the release workflow, which builds the app and drafts a 
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-10
+
 ### Added
 
 - Configurable latency probe target (`host:port`) under Preferences, applied live to the TCP/ICMP probes
@@ -24,12 +26,26 @@ Pushing a `v*` tag runs the release workflow, which builds the app and drafts a 
 - Split `src/app.rs` into `src/app/` (`embed`, `window`, `timers`, `render`, `menus`, `workers`) and `src/win/placement.rs` into `src/win/placement/` (`events`, `scan`, `geometry`)
 - Network details panel is wider and has an Export CSV button; graph label follows the selected window
 - Preferences prompts use a bordered input with an example placeholder, optional unit, help line and Save/Cancel buttons; the visibility shortcut dialog shows the captured combo in a bordered box and the active shortcut; validation errors appear in red and respect high-contrast mode
+- Recycle the canvas pixel buffer between frames instead of allocating a fresh canvas every paint
+- Bound latency label measurement with per-digit widths instead of per-character GDI calls
 
 ### Fixed
 
-- Hover tooltip no longer breaks click/double-click on the widget: the tip is click-through (`WS_EX_TRANSPARENT`) and dismisses on mouse-down, and a `WM_MOUSEMOVE` with the button held but no actual movement (posted when the tip is dismissed under the cursor) no longer cancels the pending click — only a real drag does
+- Hover tooltip no longer breaks click/double-click on the widget: the tip is click-through (`WS_EX_TRANSPARENT`) and dismisses on mouse-down, and a `WM_MOUSEMOVE` with the button held but no actual movement (posted when the tip is dismissed under the cursor) no longer cancels the pending click - only a real drag does
 - Ctrl/Alt+Enter can be assigned as the visibility shortcut again
 - Prompt dialogs reposition their input and buttons when moved between monitors with different scaling
+- Scope alert colors to the network readouts so resource meters keep their utilization colors during probe warnings and failures
+- Traffic history no longer double-counts traffic at midnight rollover
+- The download-below-threshold alert waits for a sustained streak before firing
+- Fix a use-after-free in the text dialog when its edit control fails to create
+- fsync config and history staging files before rename and back up a corrupt history file
+- Roll back the staged executable when the relaunched update exits during startup
+- Move the update swap off the UI thread with a crash marker and startup recovery
+
+### Security
+
+- Verify self-update downloads against the published SHA-256 digest and refuse assets without one; pin update downloads and checks to HTTPS GitHub hosts, including across redirects
+- Bump rustls-webpki to 0.103.16 and url to 2.5.9 for RUSTSEC-2026-0382 and RUSTSEC-2026-0592
 
 ## [2.2.1] - 2026-11-10
 
@@ -139,7 +155,8 @@ Initial release of NetSpeed Widget, a small always-on-top Windows widget that sh
 - Logger for diagnostics and troubleshooting
 - Modular code structure with separated concerns
 
-[Unreleased]: https://github.com/jn-s3s/netspeed-widget/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/jn-s3s/netspeed-widget/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/jn-s3s/netspeed-widget/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/jn-s3s/netspeed-widget/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/jn-s3s/netspeed-widget/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/jn-s3s/netspeed-widget/compare/v2.0.0...v2.1.0
