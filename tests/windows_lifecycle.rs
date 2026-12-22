@@ -255,6 +255,36 @@ impl Drop for SiblingWindow {
     }
 }
 
+/// Returns the widget rect once the app stops repositioning it on its own.
+///
+/// Occupancy scans run on a worker thread and density changes settle over two
+/// seconds, so a rect captured right after a taskbar change can go stale within
+/// milliseconds. Polls until the rect survives the `quiet` window.
+///
+/// # Panics
+/// Panics if the rect is still changing when `deadline` elapses.
+fn settled_rect(widget: HWND, quiet: Duration, deadline: Duration) -> RECT {
+    let start = Instant::now();
+    let mut last_change = start;
+    let mut previous = RECT::default();
+    unsafe { GetWindowRect(widget, &mut previous) }.unwrap();
+    loop {
+        assert!(
+            start.elapsed() < deadline,
+            "widget never stopped moving on its own"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let mut current = RECT::default();
+        unsafe { GetWindowRect(widget, &mut current) }.unwrap();
+        if current != previous {
+            previous = current;
+            last_change = Instant::now();
+        } else if last_change.elapsed() >= quiet {
+            return current;
+        }
+    }
+}
+
 fn mouse_movement_preserves_position_and_sibling_capture(widget: HWND, taskbar: HWND) {
     // A hidden sibling models another embedded app without sending desktop
     // clicks or changing the real widget's state.
@@ -279,8 +309,9 @@ fn mouse_movement_preserves_position_and_sibling_capture(widget: HWND, taskbar: 
         .unwrap(),
     );
     let capture = unsafe { GetCapture() };
-    let mut before = RECT::default();
-    unsafe { GetWindowRect(widget, &mut before) }.unwrap();
+    // Wait out any re-placement triggered by the sibling and the commands sent
+    // before this helper, so the rect is a stable reference for the assertions.
+    let before = settled_rect(widget, Duration::from_secs(3), Duration::from_secs(15));
     responsive(widget, WM_LBUTTONDOWN);
     assert_eq!(
         unsafe { GetCapture() },
@@ -839,7 +870,16 @@ fn widget_embeds_in_taskbar_with_automatic_placement() {
     std::thread::sleep(Duration::from_millis(600));
     assert!(!unsafe { IsWindowVisible(widget) }.as_bool());
     responsive(controller, WM_HOTKEY);
-    assert!(unsafe { IsWindowVisible(widget) }.as_bool());
+    // Showing waits for the asynchronous occupancy scan to place the widget, so
+    // poll for visibility instead of asserting the instant the hotkey is answered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !unsafe { IsWindowVisible(widget) }.as_bool() {
+        assert!(
+            Instant::now() < deadline,
+            "widget stayed hidden after the hotkey"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // Losing the child (as when Explorer destroys its taskbar) must leave the
     // controller alive and allow its retry timer to rebuild the attachment.
     unsafe { PostMessageW(widget, WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
